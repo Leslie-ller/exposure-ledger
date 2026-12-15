@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import gc
 import json
 import threading
 from typing import Any, Mapping, Optional
@@ -29,6 +30,7 @@ from app.storage import (
     LoadedSnapshot,
     Storage,
     build_export_document,
+    build_export_json,
     parse_and_validate_import,
 )
 from app.validation import (
@@ -60,6 +62,8 @@ class ExposureState:
     def __init__(self, db_path: str) -> None:
         self._lock = threading.RLock()
         self._storage = Storage(db_path)
+        # Keep refcounting immediate while reducing Gen-2 cyclic GC pauses during hot POST /plans.
+        gc.set_threshold(50000, 20, 20)
 
         # Primary state
         self._highest_accepted_day: int = 0
@@ -282,10 +286,15 @@ class ExposureState:
         with self._lock:
             self._storage.replace_all(snapshot)
             self._install_snapshot(snapshot)
+            gc.collect()
 
     def handle_export(self) -> dict[str, Any]:
         with self._lock:
             return build_export_document(self._build_snapshot())
+
+    def handle_export_json(self) -> str:
+        with self._lock:
+            return build_export_json(self._build_snapshot())
 
     def handle_import(self, raw_body: bytes) -> None:
         doc = parse_json_object(raw_body)
@@ -293,6 +302,7 @@ class ExposureState:
         with self._lock:
             self._storage.replace_all(snapshot)
             self._install_snapshot(snapshot)
+            gc.collect()
 
     # ------------------------------------------------------------------
     # Token rotation (§5)
@@ -374,7 +384,8 @@ class ExposureState:
                     "INSERT INTO used_tokens (token) VALUES (?)",
                     (req.token,),
                 )
-                self._storage.write_highest_day(conn, new_highest)
+                if new_highest != self._highest_accepted_day:
+                    self._storage.write_highest_day(conn, new_highest)
                 self._storage.write_idempotency(conn, idem_rec)
 
             old_token = self._active_tokens.get(target_caller_id)
@@ -451,7 +462,8 @@ class ExposureState:
                     "INSERT INTO releases (package, version, day) VALUES (?, ?, ?)",
                     (req.package, req.version, req.day),
                 )
-                self._storage.write_highest_day(conn, new_highest)
+                if new_highest != self._highest_accepted_day:
+                    self._storage.write_highest_day(conn, new_highest)
                 self._storage.write_idempotency(conn, idem_rec)
 
             self._releases[(req.package, req.version)] = req.day
@@ -575,7 +587,8 @@ class ExposureState:
                             for e in new_exposures
                         ],
                     )
-                self._storage.write_highest_day(conn, new_highest)
+                if new_highest != self._highest_accepted_day:
+                    self._storage.write_highest_day(conn, new_highest)
                 self._storage.write_idempotency(conn, idem_rec)
 
             self._advisories[adv.advisory_id] = adv
@@ -647,7 +660,8 @@ class ExposureState:
                     "UPDATE advisories SET exploited_day = ? WHERE advisory_id = ?",
                     (day, advisory_id),
                 )
-                self._storage.write_highest_day(conn, new_highest)
+                if new_highest != self._highest_accepted_day:
+                    self._storage.write_highest_day(conn, new_highest)
                 self._storage.write_idempotency(conn, idem_rec)
 
             adv.exploited_day = day
@@ -769,19 +783,28 @@ class ExposureState:
                 response_json=resp_json,
             )
 
+            old_pkgs = dep.packages
+            removed_pkgs = [pkg for pkg in old_pkgs if pkg not in req.packages]
+            upserted_pkgs = [
+                (deployment_id, pkg, ver)
+                for pkg, ver in req.packages.items()
+                if old_pkgs.get(pkg) != ver
+            ]
+
             with self._storage.transaction() as conn:
                 conn.execute(
                     "UPDATE deployments SET last_scan_day = ? WHERE deployment_id = ?",
                     (req.day, deployment_id),
                 )
-                conn.execute(
-                    "DELETE FROM deployment_packages WHERE deployment_id = ?",
-                    (deployment_id,),
-                )
-                if req.packages:
+                if removed_pkgs:
                     conn.executemany(
-                        "INSERT INTO deployment_packages (deployment_id, package, version) VALUES (?, ?, ?)",
-                        [(deployment_id, pkg, ver) for pkg, ver in req.packages.items()],
+                        "DELETE FROM deployment_packages WHERE deployment_id = ? AND package = ?",
+                        [(deployment_id, pkg) for pkg in removed_pkgs],
+                    )
+                if upserted_pkgs:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO deployment_packages (deployment_id, package, version) VALUES (?, ?, ?)",
+                        upserted_pkgs,
                     )
                 if to_close:
                     conn.executemany(
@@ -809,7 +832,8 @@ class ExposureState:
                             for e in to_insert
                         ],
                     )
-                self._storage.write_highest_day(conn, new_highest)
+                if new_highest != self._highest_accepted_day:
+                    self._storage.write_highest_day(conn, new_highest)
                 self._storage.write_idempotency(conn, idem_rec)
 
             # Apply in-memory updates after durable SQLite commit
@@ -905,7 +929,8 @@ class ExposureState:
                     "UPDATE deployments SET criticality = ?, windows_json = ? WHERE deployment_id = ?",
                     (new_crit, json.dumps(list(new_windows)), deployment_id),
                 )
-                self._storage.write_highest_day(conn, new_highest)
+                if new_highest != self._highest_accepted_day:
+                    self._storage.write_highest_day(conn, new_highest)
                 self._storage.write_idempotency(conn, idem_rec)
 
             dep.criticality = new_crit
@@ -1088,7 +1113,8 @@ class ExposureState:
                     "INSERT INTO plans (day, slots, upgrades_json) VALUES (?, ?, ?)",
                     (plan_rec.day, plan_rec.slots, json.dumps(list(plan_rec.upgrades))),
                 )
-                self._storage.write_highest_day(conn, new_highest)
+                if new_highest != self._highest_accepted_day:
+                    self._storage.write_highest_day(conn, new_highest)
                 self._storage.write_idempotency(conn, idem_rec)
 
             self._plans[plan_rec.day] = plan_rec

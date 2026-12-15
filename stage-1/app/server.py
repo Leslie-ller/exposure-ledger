@@ -104,9 +104,9 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         return Response(status_code=204)
 
     @app.get("/_test/export")
-    async def get_test_export() -> JSONResponse:
-        doc = get_state().handle_export()
-        return JSONResponse(status_code=200, content=doc)
+    async def get_test_export() -> Response:
+        doc_json = get_state().handle_export_json()
+        return Response(content=doc_json, status_code=200, media_type="application/json")
 
     @app.post("/_test/import")
     async def post_test_import(request: Request) -> Response:

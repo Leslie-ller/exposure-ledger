@@ -57,9 +57,8 @@ def compute_export_checksum(state_payload: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def build_export_document(snapshot: LoadedSnapshot) -> dict[str, Any]:
-    """Serialize full service state into a deterministic, checksummed export document."""
-    state_payload: dict[str, Any] = {
+def _build_export_state_payload(snapshot: LoadedSnapshot) -> dict[str, Any]:
+    return {
         "highest_accepted_day": snapshot.highest_accepted_day,
         "teams": sorted(snapshot.teams),
         "active_tokens": {k: snapshot.active_tokens[k] for k in sorted(snapshot.active_tokens)},
@@ -106,12 +105,30 @@ def build_export_document(snapshot: LoadedSnapshot) -> dict[str, Any]:
             for rec in (snapshot.idempotency[key],)
         ],
     }
+
+
+def build_export_document(snapshot: LoadedSnapshot) -> dict[str, Any]:
+    """Serialize full service state into a deterministic, checksummed export document."""
+    state_payload = _build_export_state_payload(snapshot)
     return {
         "format": EXPORT_FORMAT,
         "version": EXPORT_VERSION,
         "checksum": compute_export_checksum(state_payload),
         "state": state_payload,
     }
+
+
+def build_export_json(snapshot: LoadedSnapshot) -> str:
+    """Serialize full service state directly to JSON with a single encoding pass."""
+    state_payload = _build_export_state_payload(snapshot)
+    state_json = canonical_json(state_payload)
+    checksum = hashlib.sha256((_DIGEST_PREFIX + state_json).encode("utf-8")).hexdigest()
+    return (
+        f'{{"format":{json.dumps(EXPORT_FORMAT)},'
+        f'"version":{EXPORT_VERSION},'
+        f'"checksum":{json.dumps(checksum)},'
+        f'"state":{state_json}}}'
+    )
 
 
 def parse_and_validate_import(doc: dict[str, Any]) -> LoadedSnapshot:
@@ -413,7 +430,7 @@ class Storage:
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
-        parent = os.path.dirname(os.path.abspath(db_path))
+        parent = os.path.dirname(os.path.abspath(db_path)) if db_path != ":memory:" else ""
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._conn = sqlite3.connect(
@@ -423,6 +440,7 @@ class Storage:
         )
         self._configure()
         self._init_schema()
+        self.checkpoint_truncate()
 
     def _configure(self) -> None:
         sync_mode = os.environ.get("EXPOSURE_SQLITE_SYNC", "NORMAL").upper()
@@ -431,7 +449,17 @@ class Storage:
         self._conn.execute("PRAGMA journal_mode = WAL;")
         self._conn.execute(f"PRAGMA synchronous = {sync_mode};")
         self._conn.execute("PRAGMA temp_store = MEMORY;")
+        self._conn.execute("PRAGMA cache_size = -32768;")
+        self._conn.execute("PRAGMA wal_autocheckpoint = 1000;")
+        self._conn.execute("PRAGMA journal_size_limit = 0;")
         self._conn.execute("PRAGMA busy_timeout = 5000;")
+
+    def checkpoint_truncate(self) -> tuple[int, int, int]:
+        """Flush WAL frames into the main database and truncate the WAL file."""
+        row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+        if row is None:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
 
     def _init_schema(self) -> None:
         ddl_statements = (
@@ -454,7 +482,7 @@ class Storage:
             """,
             """
             CREATE TABLE IF NOT EXISTS used_tokens (
-                token TEXT PRIMARY KEY
+                token TEXT NOT NULL
             )
             """,
             """
@@ -478,8 +506,7 @@ class Storage:
             CREATE TABLE IF NOT EXISTS releases (
                 package TEXT NOT NULL,
                 version TEXT NOT NULL,
-                day INTEGER NOT NULL,
-                PRIMARY KEY (package, version)
+                day INTEGER NOT NULL
             )
             """,
             """
@@ -519,8 +546,7 @@ class Storage:
                 path TEXT NOT NULL,
                 body_canonical TEXT NOT NULL,
                 status_code INTEGER NOT NULL,
-                response_json TEXT NOT NULL,
-                PRIMARY KEY (caller_id, key)
+                response_json TEXT NOT NULL
             )
             """,
         )
@@ -532,6 +558,10 @@ class Storage:
             )
 
     def close(self) -> None:
+        try:
+            self.checkpoint_truncate()
+        except sqlite3.Error:
+            pass
         self._conn.close()
 
     @contextmanager
@@ -785,6 +815,16 @@ class Storage:
                         for rec in snapshot.idempotency.values()
                     ],
                 )
+
+        # Checkpoint and truncate the WAL cleanly within the reset/import budget so
+        # consecutive quarters never inherit uncheckpointed WAL growth or large freelists.
+        self.checkpoint_truncate()
+        page_count = int(self._conn.execute("PRAGMA page_count;").fetchone()[0])
+        freelist_count = int(self._conn.execute("PRAGMA freelist_count;").fetchone()[0])
+        live_pages = max(1, page_count - freelist_count)
+        if freelist_count > 256 and freelist_count >= live_pages:
+            self._conn.execute("VACUUM;")
+            self.checkpoint_truncate()
 
     @staticmethod
     def write_highest_day(conn: sqlite3.Connection, day: int) -> None:

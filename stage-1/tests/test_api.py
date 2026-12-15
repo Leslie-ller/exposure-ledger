@@ -852,3 +852,108 @@ def test_additional_edge_cases(client: TestClient) -> None:
         json={"day": 3, "slots": 1001},
     ).status_code == 422
 
+
+def test_wal_checkpoint_truncate_on_reset_and_import(tmp_path: Path) -> None:
+    db_file = tmp_path / "wal_reset.db"
+    wal_file = tmp_path / "wal_reset.db-wal"
+    app = create_app(db_path=str(db_file))
+    with TestClient(app) as c:
+        assert c.post("/_test/reset", json=DEFAULT_RESET).status_code == 204
+        # Generate substantial WAL traffic (hundreds of releases & scans)
+        for i in range(400):
+            r = c.post(
+                "/releases",
+                headers=auth("tok-feed", f"wal-rel-{i}"),
+                json={"package": "libz", "version": f"1.{i}.0", "day": 1},
+            )
+            assert r.status_code == 201
+        assert wal_file.exists() and wal_file.stat().st_size > 0
+
+        # Export -> reset -> verify WAL truncated to 0 bytes -> import -> verify WAL truncated
+        exported = c.get("/_test/export").json()
+        assert c.post("/_test/reset", json=DEFAULT_RESET).status_code == 204
+        assert not wal_file.exists() or wal_file.stat().st_size == 0
+
+        assert c.post("/_test/import", json=exported).status_code == 204
+        assert not wal_file.exists() or wal_file.stat().st_size == 0
+
+        # Re-open on disk and confirm all 400 releases persisted cleanly
+    app2 = create_app(db_path=str(db_file))
+    with TestClient(app2) as c2:
+        # Duplicate release 1.399.0 must be rejected with 409 already_released
+        dup = c2.post(
+            "/releases",
+            headers=auth("tok-feed", "wal-rel-dup-check"),
+            json={"package": "libz", "version": "1.399.0", "day": 1},
+        )
+        assert dup.status_code == 409
+        assert dup.json()["error"]["code"] == "already_released"
+
+
+def test_scan_package_diff_persistence_across_restart(tmp_path: Path) -> None:
+    db_file = tmp_path / "scan_diff.db"
+    app = create_app(db_path=str(db_file))
+    with TestClient(app) as c:
+        assert c.post("/_test/reset", json=DEFAULT_RESET).status_code == 204
+        for pkg, ver in [
+            ("pkg-a", "1.0.0"),
+            ("pkg-a", "1.1.0"),
+            ("pkg-b", "2.0.0"),
+            ("pkg-c", "3.0.0"),
+        ]:
+            assert c.post(
+                "/releases",
+                headers=auth("tok-feed", f"rel-{pkg}-{ver}"),
+                json={"package": pkg, "version": ver, "day": 1},
+            ).status_code == 201
+
+        # Scan 1: pkg-a@1.0.0, pkg-b@2.0.0
+        assert c.post(
+            "/deployments/d1/scans",
+            headers=auth("tok-scanner", "s1"),
+            json={
+                "day": 1,
+                "packages": [
+                    {"package": "pkg-a", "version": "1.0.0"},
+                    {"package": "pkg-b", "version": "2.0.0"},
+                ],
+            },
+        ).status_code == 200
+
+        # Scan 2: unchanged scan (0 package mutations)
+        assert c.post(
+            "/deployments/d1/scans",
+            headers=auth("tok-scanner", "s2"),
+            json={
+                "day": 2,
+                "packages": [
+                    {"package": "pkg-a", "version": "1.0.0"},
+                    {"package": "pkg-b", "version": "2.0.0"},
+                ],
+            },
+        ).status_code == 200
+
+        # Scan 3: update pkg-a -> 1.1.0, remove pkg-b, add pkg-c@3.0.0
+        assert c.post(
+            "/deployments/d1/scans",
+            headers=auth("tok-scanner", "s3"),
+            json={
+                "day": 3,
+                "packages": [
+                    {"package": "pkg-a", "version": "1.1.0"},
+                    {"package": "pkg-c", "version": "3.0.0"},
+                ],
+            },
+        ).status_code == 200
+
+    # Restart and verify exact packages persisted
+    app2 = create_app(db_path=str(db_file))
+    with TestClient(app2) as c2:
+        dep = c2.get("/deployments/d1", headers=auth("tok-ops")).json()["deployment"]
+        assert dep["last_scan_day"] == 3
+        assert dep["packages"] == [
+            {"package": "pkg-a", "version": "1.1.0"},
+            {"package": "pkg-c", "version": "3.0.0"},
+        ]
+
+

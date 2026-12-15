@@ -88,6 +88,12 @@ class ExposureState:
         self._releases_by_pkg_strs: dict[str, list[str]] = {}
         self._version_tuples: dict[str, VersionTuple] = {}
 
+        # Cached immutable planner views (rebuilt incrementally on mutation)
+        self._plan_deployments: dict[str, PlanDeployment] = {}
+        self._plan_advisories: dict[str, PlanAdvisory] = {}
+        self._plan_exposures: dict[tuple[str, str], PlanExposure] = {}
+        self._plan_releases: dict[str, tuple[str, ...]] = {}
+
         snapshot = self._storage.load_snapshot()
         self._install_snapshot(snapshot)
 
@@ -146,10 +152,59 @@ class ExposureState:
 
         self._releases_by_pkg_keys = {}
         self._releases_by_pkg_strs = {}
+        self._plan_releases = {}
         for pkg, pairs in pkg_pairs.items():
             pairs.sort(key=lambda item: item[0])
             self._releases_by_pkg_keys[pkg] = [p[0] for p in pairs]
-            self._releases_by_pkg_strs[pkg] = [p[1] for p in pairs]
+            strs = [p[1] for p in pairs]
+            self._releases_by_pkg_strs[pkg] = strs
+            self._plan_releases[pkg] = tuple(strs)
+
+        self._plan_deployments = {
+            dep_id: self._make_plan_deployment(dep)
+            for dep_id, dep in self._deployments.items()
+        }
+        self._plan_advisories = {
+            adv_id: self._make_plan_advisory(adv)
+            for adv_id, adv in self._advisories.items()
+        }
+        self._plan_exposures = {
+            key: self._make_plan_exposure(exp)
+            for key, exp in self._exposures.items()
+        }
+
+    @staticmethod
+    def _make_plan_deployment(dep: DeploymentRecord) -> PlanDeployment:
+        return PlanDeployment(
+            deployment_id=dep.deployment_id,
+            team_id=dep.team_id,
+            criticality=dep.criticality,
+            windows=dep.windows_set,
+            packages=dict(dep.packages),
+        )
+
+    @staticmethod
+    def _make_plan_advisory(adv: AdvisoryRecord) -> PlanAdvisory:
+        return PlanAdvisory(
+            advisory_id=adv.advisory_id,
+            package=adv.package,
+            ranges=adv.ranges,
+            severity=adv.severity,
+            likelihood=adv.likelihood,
+            published_day=adv.published_day,
+            exploited_day=adv.exploited_day,
+        )
+
+    @staticmethod
+    def _make_plan_exposure(exp: ExposureRecord) -> PlanExposure:
+        return PlanExposure(
+            deployment_id=exp.deployment_id,
+            advisory_id=exp.advisory_id,
+            package=exp.package,
+            version=exp.version,
+            opened_day=exp.opened_day,
+            fix_by=exp.fix_by,
+        )
 
     def _intern_version(self, ver: str) -> VersionTuple:
         vt = self._version_tuples.get(ver)
@@ -236,7 +291,7 @@ class ExposureState:
             response_json=resp_json,
         )
         with self._storage.transaction() as conn:
-            self._storage.write_idempotency(conn, rec)
+            self._storage.append_event(conn, "refusal", {}, idem=rec)
         self._idempotency[(caller_id, key)] = rec
         return (err.status_code, resp_json)
 
@@ -376,17 +431,13 @@ class ExposureState:
             )
 
             with self._storage.transaction() as conn:
-                conn.execute(
-                    "INSERT OR REPLACE INTO active_tokens (caller_id, token) VALUES (?, ?)",
-                    (target_caller_id, req.token),
+                self._storage.append_event(
+                    conn,
+                    "token",
+                    {"target": target_caller_id, "token": req.token},
+                    idem=idem_rec,
+                    highest=new_highest if new_highest != self._highest_accepted_day else None,
                 )
-                conn.execute(
-                    "INSERT INTO used_tokens (token) VALUES (?)",
-                    (req.token,),
-                )
-                if new_highest != self._highest_accepted_day:
-                    self._storage.write_highest_day(conn, new_highest)
-                self._storage.write_idempotency(conn, idem_rec)
 
             old_token = self._active_tokens.get(target_caller_id)
             if old_token is not None:
@@ -458,13 +509,13 @@ class ExposureState:
             )
 
             with self._storage.transaction() as conn:
-                conn.execute(
-                    "INSERT INTO releases (package, version, day) VALUES (?, ?, ?)",
-                    (req.package, req.version, req.day),
+                self._storage.append_event(
+                    conn,
+                    "release",
+                    {"package": req.package, "version": req.version, "day": req.day},
+                    idem=idem_rec,
+                    highest=new_highest if new_highest != self._highest_accepted_day else None,
                 )
-                if new_highest != self._highest_accepted_day:
-                    self._storage.write_highest_day(conn, new_highest)
-                self._storage.write_idempotency(conn, idem_rec)
 
             self._releases[(req.package, req.version)] = req.day
             vt = self._intern_version(req.version)
@@ -473,6 +524,7 @@ class ExposureState:
             idx = bisect.bisect_left(keys_list, vt)
             keys_list.insert(idx, vt)
             strs_list.insert(idx, req.version)
+            self._plan_releases[req.package] = tuple(strs_list)
             self._highest_accepted_day = new_highest
             self._idempotency[(caller.caller_id, idem_key)] = idem_rec
             return (201, resp_json)
@@ -546,7 +598,8 @@ class ExposureState:
                         )
 
             new_highest = max(self._highest_accepted_day, req.day)
-            resp_payload = {"advisory": adv.to_api_dict()}
+            adv_api_dict = adv.to_api_dict()
+            resp_payload = {"advisory": adv_api_dict}
             resp_json = json.dumps(resp_payload, separators=(",", ":"))
             idem_rec = IdempotencyRecord(
                 caller_id=caller.caller_id,
@@ -559,43 +612,35 @@ class ExposureState:
             )
 
             with self._storage.transaction() as conn:
-                conn.execute(
-                    "INSERT INTO advisories (advisory_id, package, ranges_json, severity, likelihood, published_day, exploited_day) "
-                    "VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                    (
-                        adv.advisory_id,
-                        adv.package,
-                        json.dumps([r.to_dict() for r in adv.ranges]),
-                        adv.severity,
-                        adv.likelihood,
-                        adv.published_day,
-                    ),
-                )
-                if new_exposures:
-                    conn.executemany(
-                        "INSERT INTO exposures (deployment_id, advisory_id, package, version, opened_day, fix_by) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        [
-                            (
+                self._storage.append_event(
+                    conn,
+                    "advisory",
+                    {
+                        "advisory": adv_api_dict,
+                        "exposures": [
+                            [
                                 e.deployment_id,
                                 e.advisory_id,
                                 e.package,
                                 e.version,
                                 e.opened_day,
                                 e.fix_by,
-                            )
+                            ]
                             for e in new_exposures
                         ],
-                    )
-                if new_highest != self._highest_accepted_day:
-                    self._storage.write_highest_day(conn, new_highest)
-                self._storage.write_idempotency(conn, idem_rec)
+                    },
+                    idem=idem_rec,
+                    highest=new_highest if new_highest != self._highest_accepted_day else None,
+                )
 
             self._advisories[adv.advisory_id] = adv
             self._pkg_to_advisories.setdefault(adv.package, []).append(adv)
+            self._plan_advisories[adv.advisory_id] = self._make_plan_advisory(adv)
             for exp in new_exposures:
-                self._exposures[(exp.deployment_id, exp.advisory_id)] = exp
+                key_pair = (exp.deployment_id, exp.advisory_id)
+                self._exposures[key_pair] = exp
                 self._dep_exposures[exp.deployment_id][exp.advisory_id] = exp
+                self._plan_exposures[key_pair] = self._make_plan_exposure(exp)
             self._highest_accepted_day = new_highest
             self._idempotency[(caller.caller_id, idem_key)] = idem_rec
             return (201, resp_json)
@@ -656,15 +701,16 @@ class ExposureState:
             )
 
             with self._storage.transaction() as conn:
-                conn.execute(
-                    "UPDATE advisories SET exploited_day = ? WHERE advisory_id = ?",
-                    (day, advisory_id),
+                self._storage.append_event(
+                    conn,
+                    "exploited",
+                    {"advisory_id": advisory_id, "day": day},
+                    idem=idem_rec,
+                    highest=new_highest if new_highest != self._highest_accepted_day else None,
                 )
-                if new_highest != self._highest_accepted_day:
-                    self._storage.write_highest_day(conn, new_highest)
-                self._storage.write_idempotency(conn, idem_rec)
 
             adv.exploited_day = day
+            self._plan_advisories[advisory_id] = self._make_plan_advisory(adv)
             self._highest_accepted_day = new_highest
             self._idempotency[(caller.caller_id, idem_key)] = idem_rec
             return (200, resp_json)
@@ -786,55 +832,37 @@ class ExposureState:
             old_pkgs = dep.packages
             removed_pkgs = [pkg for pkg in old_pkgs if pkg not in req.packages]
             upserted_pkgs = [
-                (deployment_id, pkg, ver)
+                [pkg, ver]
                 for pkg, ver in req.packages.items()
                 if old_pkgs.get(pkg) != ver
             ]
 
             with self._storage.transaction() as conn:
-                conn.execute(
-                    "UPDATE deployments SET last_scan_day = ? WHERE deployment_id = ?",
-                    (req.day, deployment_id),
-                )
-                if removed_pkgs:
-                    conn.executemany(
-                        "DELETE FROM deployment_packages WHERE deployment_id = ? AND package = ?",
-                        [(deployment_id, pkg) for pkg in removed_pkgs],
-                    )
-                if upserted_pkgs:
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO deployment_packages (deployment_id, package, version) VALUES (?, ?, ?)",
-                        upserted_pkgs,
-                    )
-                if to_close:
-                    conn.executemany(
-                        "DELETE FROM exposures WHERE deployment_id = ? AND advisory_id = ?",
-                        [(deployment_id, adv_id) for adv_id in to_close],
-                    )
-                if to_update_ver:
-                    conn.executemany(
-                        "UPDATE exposures SET version = ? WHERE deployment_id = ? AND advisory_id = ?",
-                        to_update_ver,
-                    )
-                if to_insert:
-                    conn.executemany(
-                        "INSERT INTO exposures (deployment_id, advisory_id, package, version, opened_day, fix_by) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        [
-                            (
+                self._storage.append_event(
+                    conn,
+                    "scan",
+                    {
+                        "deployment_id": deployment_id,
+                        "day": req.day,
+                        "removed": removed_pkgs,
+                        "upserted": upserted_pkgs,
+                        "close": to_close,
+                        "update_ver": [[adv_id, new_ver] for new_ver, _, adv_id in to_update_ver],
+                        "insert": [
+                            [
                                 e.deployment_id,
                                 e.advisory_id,
                                 e.package,
                                 e.version,
                                 e.opened_day,
                                 e.fix_by,
-                            )
+                            ]
                             for e in to_insert
                         ],
-                    )
-                if new_highest != self._highest_accepted_day:
-                    self._storage.write_highest_day(conn, new_highest)
-                self._storage.write_idempotency(conn, idem_rec)
+                    },
+                    idem=idem_rec,
+                    highest=new_highest if new_highest != self._highest_accepted_day else None,
+                )
 
             # Apply in-memory updates after durable SQLite commit
             for old_pkg in dep.packages:
@@ -848,17 +876,24 @@ class ExposureState:
             dep.last_scan_day = req.day
             for pkg, ver in dep.packages.items():
                 self._pkg_to_deployments.setdefault(pkg, {})[deployment_id] = ver
+            self._plan_deployments[deployment_id] = self._make_plan_deployment(dep)
 
             for adv_id in to_close:
                 existing_by_adv.pop(adv_id, None)
-                self._exposures.pop((deployment_id, adv_id), None)
+                key_pair = (deployment_id, adv_id)
+                self._exposures.pop(key_pair, None)
+                self._plan_exposures.pop(key_pair, None)
 
             for new_ver, _, adv_id in to_update_ver:
-                existing_by_adv[adv_id].version = new_ver
+                exp = existing_by_adv[adv_id]
+                exp.version = new_ver
+                self._plan_exposures[(deployment_id, adv_id)] = self._make_plan_exposure(exp)
 
             for exp in to_insert:
                 existing_by_adv[exp.advisory_id] = exp
-                self._exposures[(deployment_id, exp.advisory_id)] = exp
+                key_pair = (deployment_id, exp.advisory_id)
+                self._exposures[key_pair] = exp
+                self._plan_exposures[key_pair] = self._make_plan_exposure(exp)
 
             self._highest_accepted_day = new_highest
             self._idempotency[(caller.caller_id, idem_key)] = idem_rec
@@ -925,17 +960,22 @@ class ExposureState:
             )
 
             with self._storage.transaction() as conn:
-                conn.execute(
-                    "UPDATE deployments SET criticality = ?, windows_json = ? WHERE deployment_id = ?",
-                    (new_crit, json.dumps(list(new_windows)), deployment_id),
+                self._storage.append_event(
+                    conn,
+                    "change",
+                    {
+                        "deployment_id": deployment_id,
+                        "criticality": new_crit,
+                        "windows": list(new_windows),
+                    },
+                    idem=idem_rec,
+                    highest=new_highest if new_highest != self._highest_accepted_day else None,
                 )
-                if new_highest != self._highest_accepted_day:
-                    self._storage.write_highest_day(conn, new_highest)
-                self._storage.write_idempotency(conn, idem_rec)
 
             dep.criticality = new_crit
             dep.windows = new_windows
             dep.windows_set = frozenset(new_windows)
+            self._plan_deployments[deployment_id] = self._make_plan_deployment(dep)
             self._highest_accepted_day = new_highest
             self._idempotency[(caller.caller_id, idem_key)] = idem_rec
             return (200, resp_json)
@@ -1002,50 +1042,13 @@ class ExposureState:
     # ------------------------------------------------------------------
 
     def _build_planning_context(self, day: int, slots: int) -> PlanningContext:
-        deployments = {
-            dep_id: PlanDeployment(
-                deployment_id=dep.deployment_id,
-                team_id=dep.team_id,
-                criticality=dep.criticality,
-                windows=dep.windows_set,
-                packages=dict(dep.packages),
-            )
-            for dep_id, dep in self._deployments.items()
-        }
-        advisories = {
-            adv_id: PlanAdvisory(
-                advisory_id=adv.advisory_id,
-                package=adv.package,
-                ranges=adv.ranges,
-                severity=adv.severity,
-                likelihood=adv.likelihood,
-                published_day=adv.published_day,
-                exploited_day=adv.exploited_day,
-            )
-            for adv_id, adv in self._advisories.items()
-        }
-        open_exposures = tuple(
-            PlanExposure(
-                deployment_id=exp.deployment_id,
-                advisory_id=exp.advisory_id,
-                package=exp.package,
-                version=exp.version,
-                opened_day=exp.opened_day,
-                fix_by=exp.fix_by,
-            )
-            for exp in self._exposures.values()
-        )
-        releases = {
-            pkg: tuple(ver_list)
-            for pkg, ver_list in self._releases_by_pkg_strs.items()
-        }
         return PlanningContext(
             day=day,
             slots=slots,
-            deployments=deployments,
-            advisories=advisories,
-            open_exposures=open_exposures,
-            releases=releases,
+            deployments=dict(self._plan_deployments),
+            advisories=dict(self._plan_advisories),
+            open_exposures=tuple(self._plan_exposures.values()),
+            releases=dict(self._plan_releases),
             version_tuples=dict(self._version_tuples),
         )
 
@@ -1109,13 +1112,17 @@ class ExposureState:
             )
 
             with self._storage.transaction() as conn:
-                conn.execute(
-                    "INSERT INTO plans (day, slots, upgrades_json) VALUES (?, ?, ?)",
-                    (plan_rec.day, plan_rec.slots, json.dumps(list(plan_rec.upgrades))),
+                self._storage.append_event(
+                    conn,
+                    "plan",
+                    {
+                        "day": plan_rec.day,
+                        "slots": plan_rec.slots,
+                        "upgrades": list(plan_rec.upgrades),
+                    },
+                    idem=idem_rec,
+                    highest=new_highest if new_highest != self._highest_accepted_day else None,
                 )
-                if new_highest != self._highest_accepted_day:
-                    self._storage.write_highest_day(conn, new_highest)
-                self._storage.write_idempotency(conn, idem_rec)
 
             self._plans[plan_rec.day] = plan_rec
             self._highest_accepted_day = new_highest

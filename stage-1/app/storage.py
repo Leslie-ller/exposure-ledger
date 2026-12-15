@@ -425,8 +425,219 @@ def parse_and_validate_import(doc: dict[str, Any]) -> LoadedSnapshot:
     )
 
 
+def _empty_snapshot() -> LoadedSnapshot:
+    return LoadedSnapshot(
+        highest_accepted_day=0,
+        teams=set(),
+        active_tokens={},
+        used_tokens=set(),
+        deployments={},
+        releases={},
+        advisories={},
+        exposures={},
+        plans={},
+        idempotency={},
+    )
+
+
+def _snapshot_from_state_dict(state: dict[str, Any]) -> LoadedSnapshot:
+    """Reconstruct a LoadedSnapshot from a persisted internal state dictionary."""
+    deployments: dict[str, DeploymentRecord] = {}
+    for item in state["deployments"]:
+        windows = tuple(sorted(item["windows"]))
+        deployments[item["deployment_id"]] = DeploymentRecord(
+            deployment_id=item["deployment_id"],
+            team_id=item["team_id"],
+            criticality=item["criticality"],
+            windows=windows,
+            windows_set=frozenset(windows),
+            packages={p["package"]: p["version"] for p in item["packages"]},
+            last_scan_day=item["last_scan_day"],
+        )
+
+    releases = {
+        (item["package"], item["version"]): item["day"]
+        for item in state["releases"]
+    }
+
+    advisories: dict[str, AdvisoryRecord] = {}
+    for item in state["advisories"]:
+        ranges = tuple(
+            VersionRange(
+                introduced=parse_version(r["introduced"]) if r["introduced"] is not None else None,
+                fixed=parse_version(r["fixed"]) if r["fixed"] is not None else None,
+            )
+            for r in item["ranges"]
+        )
+        advisories[item["advisory_id"]] = AdvisoryRecord(
+            advisory_id=item["advisory_id"],
+            package=item["package"],
+            ranges=ranges,
+            severity=item["severity"],
+            likelihood=item["likelihood"],
+            published_day=item["published_day"],
+            exploited_day=item["exploited_day"],
+        )
+
+    exposures: dict[tuple[str, str], ExposureRecord] = {}
+    for item in state["exposures"]:
+        exposures[(item["deployment_id"], item["advisory_id"])] = ExposureRecord(
+            deployment_id=item["deployment_id"],
+            advisory_id=item["advisory_id"],
+            package=item["package"],
+            version=item["version"],
+            opened_day=item["opened_day"],
+            fix_by=item["fix_by"],
+        )
+
+    plans = {
+        item["day"]: PlanRecord(
+            day=item["day"],
+            slots=item["slots"],
+            upgrades=tuple(item["upgrades"]),
+        )
+        for item in state["plans"]
+    }
+
+    idempotency = {
+        (item["caller_id"], item["key"]): IdempotencyRecord(
+            caller_id=item["caller_id"],
+            key=item["key"],
+            method=item["method"],
+            path=item["path"],
+            body_canonical=item["body_canonical"],
+            status_code=item["status_code"],
+            response_json=item["response_json"],
+        )
+        for item in state["idempotency"]
+    }
+
+    return LoadedSnapshot(
+        highest_accepted_day=state["highest_accepted_day"],
+        teams=set(state["teams"]),
+        active_tokens=dict(state["active_tokens"]),
+        used_tokens=set(state["used_tokens"]),
+        deployments=deployments,
+        releases=releases,
+        advisories=advisories,
+        exposures=exposures,
+        plans=plans,
+        idempotency=idempotency,
+    )
+
+
+def _encode_idem(rec: IdempotencyRecord) -> list[Any]:
+    return [
+        rec.caller_id,
+        rec.key,
+        rec.method,
+        rec.path,
+        rec.body_canonical,
+        rec.status_code,
+        rec.response_json,
+    ]
+
+
+def _apply_journal_event(snap: LoadedSnapshot, op: str, p: dict[str, Any]) -> None:
+    """Replay one persisted journal mutation onto `snap` during startup recovery."""
+    idem = p.get("idem")
+    if idem is not None:
+        rec = IdempotencyRecord(
+            caller_id=idem[0],
+            key=idem[1],
+            method=idem[2],
+            path=idem[3],
+            body_canonical=idem[4],
+            status_code=idem[5],
+            response_json=idem[6],
+        )
+        snap.idempotency[(rec.caller_id, rec.key)] = rec
+
+    highest = p.get("highest")
+    if highest is not None and highest > snap.highest_accepted_day:
+        snap.highest_accepted_day = highest
+
+    if op == "refusal":
+        return
+    if op == "token":
+        snap.active_tokens[p["target"]] = p["token"]
+        snap.used_tokens.add(p["token"])
+        return
+    if op == "release":
+        snap.releases[(p["package"], p["version"])] = p["day"]
+        return
+    if op == "advisory":
+        a = p["advisory"]
+        ranges = tuple(
+            VersionRange(
+                introduced=parse_version(r["introduced"]) if r["introduced"] is not None else None,
+                fixed=parse_version(r["fixed"]) if r["fixed"] is not None else None,
+            )
+            for r in a["ranges"]
+        )
+        snap.advisories[a["advisory_id"]] = AdvisoryRecord(
+            advisory_id=a["advisory_id"],
+            package=a["package"],
+            ranges=ranges,
+            severity=a["severity"],
+            likelihood=a["likelihood"],
+            published_day=a["published_day"],
+            exploited_day=a["exploited_day"],
+        )
+        for dep_id, adv_id, pkg, ver, opened_day, fix_by in p["exposures"]:
+            snap.exposures[(dep_id, adv_id)] = ExposureRecord(
+                deployment_id=dep_id,
+                advisory_id=adv_id,
+                package=pkg,
+                version=ver,
+                opened_day=opened_day,
+                fix_by=fix_by,
+            )
+        return
+    if op == "exploited":
+        snap.advisories[p["advisory_id"]].exploited_day = p["day"]
+        return
+    if op == "scan":
+        dep_id = p["deployment_id"]
+        dep = snap.deployments[dep_id]
+        dep.last_scan_day = p["day"]
+        for pkg in p["removed"]:
+            dep.packages.pop(pkg, None)
+        for pkg, ver in p["upserted"]:
+            dep.packages[pkg] = ver
+        for adv_id in p["close"]:
+            snap.exposures.pop((dep_id, adv_id), None)
+        for adv_id, new_ver in p["update_ver"]:
+            snap.exposures[(dep_id, adv_id)].version = new_ver
+        for d_id, a_id, pkg, ver, opened_day, fix_by in p["insert"]:
+            snap.exposures[(d_id, a_id)] = ExposureRecord(
+                deployment_id=d_id,
+                advisory_id=a_id,
+                package=pkg,
+                version=ver,
+                opened_day=opened_day,
+                fix_by=fix_by,
+            )
+        return
+    if op == "change":
+        dep = snap.deployments[p["deployment_id"]]
+        dep.criticality = p["criticality"]
+        windows = tuple(sorted(p["windows"]))
+        dep.windows = windows
+        dep.windows_set = frozenset(windows)
+        return
+    if op == "plan":
+        snap.plans[p["day"]] = PlanRecord(
+            day=p["day"],
+            slots=p["slots"],
+            upgrades=tuple(p["upgrades"]),
+        )
+        return
+    raise ValueError(f"unknown journal op: {op!r}")
+
+
 class Storage:
-    """Authoritative SQLite WAL store for crash-safe atomic persistence."""
+    """Authoritative SQLite WAL store backed by a base snapshot and append-only journal."""
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
@@ -446,11 +657,15 @@ class Storage:
         sync_mode = os.environ.get("EXPOSURE_SQLITE_SYNC", "NORMAL").upper()
         if sync_mode not in ("OFF", "NORMAL", "FULL", "EXTRA"):
             sync_mode = "NORMAL"
+        # Use 1 KiB pages on newly created DBs so single-row append commits write minimal WAL bytes.
+        self._conn.execute("PRAGMA page_size = 1024;")
         self._conn.execute("PRAGMA journal_mode = WAL;")
         self._conn.execute(f"PRAGMA synchronous = {sync_mode};")
         self._conn.execute("PRAGMA temp_store = MEMORY;")
         self._conn.execute("PRAGMA cache_size = -32768;")
-        self._conn.execute("PRAGMA wal_autocheckpoint = 1000;")
+        # Disable synchronous mid-request autocheckpoints so regular COMMITs never stall on fsync;
+        # reset, import, startup, and close explicitly checkpoint and truncate the WAL to 0 bytes.
+        self._conn.execute("PRAGMA wal_autocheckpoint = 0;")
         self._conn.execute("PRAGMA journal_size_limit = 0;")
         self._conn.execute("PRAGMA busy_timeout = 5000;")
 
@@ -464,98 +679,22 @@ class Storage:
     def _init_schema(self) -> None:
         ddl_statements = (
             """
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS snapshot_store (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                payload_json TEXT NOT NULL
             )
             """,
             """
-            CREATE TABLE IF NOT EXISTS teams (
-                team_id TEXT PRIMARY KEY
-            )
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS active_tokens (
-                caller_id TEXT PRIMARY KEY,
-                token TEXT NOT NULL UNIQUE
-            )
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS used_tokens (
-                token TEXT NOT NULL
-            )
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS deployments (
-                deployment_id TEXT PRIMARY KEY,
-                team_id TEXT NOT NULL,
-                criticality INTEGER NOT NULL,
-                windows_json TEXT NOT NULL,
-                last_scan_day INTEGER
-            )
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS deployment_packages (
-                deployment_id TEXT NOT NULL,
-                package TEXT NOT NULL,
-                version TEXT NOT NULL,
-                PRIMARY KEY (deployment_id, package)
-            )
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS releases (
-                package TEXT NOT NULL,
-                version TEXT NOT NULL,
-                day INTEGER NOT NULL
-            )
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS advisories (
-                advisory_id TEXT PRIMARY KEY,
-                package TEXT NOT NULL,
-                ranges_json TEXT NOT NULL,
-                severity INTEGER NOT NULL,
-                likelihood INTEGER NOT NULL,
-                published_day INTEGER NOT NULL,
-                exploited_day INTEGER
-            )
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS exposures (
-                deployment_id TEXT NOT NULL,
-                advisory_id TEXT NOT NULL,
-                package TEXT NOT NULL,
-                version TEXT NOT NULL,
-                opened_day INTEGER NOT NULL,
-                fix_by INTEGER NOT NULL,
-                PRIMARY KEY (deployment_id, advisory_id)
-            )
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS plans (
-                day INTEGER PRIMARY KEY,
-                slots INTEGER NOT NULL,
-                upgrades_json TEXT NOT NULL
-            )
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS idempotency (
-                caller_id TEXT NOT NULL,
-                key TEXT NOT NULL,
-                method TEXT NOT NULL,
-                path TEXT NOT NULL,
-                body_canonical TEXT NOT NULL,
-                status_code INTEGER NOT NULL,
-                response_json TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS journal (
+                seq INTEGER PRIMARY KEY,
+                op TEXT NOT NULL,
+                payload_json TEXT NOT NULL
             )
             """,
         )
         with self.transaction() as conn:
             for stmt in ddl_statements:
                 conn.execute(stmt)
-            conn.execute(
-                "INSERT OR IGNORE INTO meta (key, value) VALUES ('highest_accepted_day', '0')"
-            )
 
     def close(self) -> None:
         try:
@@ -576,245 +715,31 @@ class Storage:
             raise
 
     def load_snapshot(self) -> LoadedSnapshot:
-        """Load full persisted state into memory on startup."""
+        """Load persisted base snapshot and replay all committed journal events."""
         cur = self._conn.cursor()
+        row = cur.execute("SELECT payload_json FROM snapshot_store WHERE id = 1").fetchone()
+        snap = _snapshot_from_state_dict(json.loads(row[0])) if row is not None else _empty_snapshot()
 
-        row = cur.execute(
-            "SELECT value FROM meta WHERE key = 'highest_accepted_day'"
-        ).fetchone()
-        highest_day = int(row[0]) if row is not None else 0
-
-        teams = {r[0] for r in cur.execute("SELECT team_id FROM teams").fetchall()}
-        active_tokens = {
-            r[0]: r[1]
-            for r in cur.execute("SELECT caller_id, token FROM active_tokens").fetchall()
-        }
-        used_tokens = {r[0] for r in cur.execute("SELECT token FROM used_tokens").fetchall()}
-
-        deployments: dict[str, DeploymentRecord] = {}
-        for dep_id, team_id, crit, windows_json, last_scan_day in cur.execute(
-            "SELECT deployment_id, team_id, criticality, windows_json, last_scan_day FROM deployments"
+        for op, payload_json in cur.execute(
+            "SELECT op, payload_json FROM journal ORDER BY seq ASC"
         ).fetchall():
-            windows = tuple(sorted(json.loads(windows_json)))
-            deployments[dep_id] = DeploymentRecord(
-                deployment_id=dep_id,
-                team_id=team_id,
-                criticality=crit,
-                windows=windows,
-                windows_set=frozenset(windows),
-                packages={},
-                last_scan_day=last_scan_day,
-            )
+            _apply_journal_event(snap, op, json.loads(payload_json))
 
-        for dep_id, pkg, ver in cur.execute(
-            "SELECT deployment_id, package, version FROM deployment_packages"
-        ).fetchall():
-            if dep_id in deployments:
-                deployments[dep_id].packages[pkg] = ver
-
-        releases = {
-            (pkg, ver): day
-            for pkg, ver, day in cur.execute(
-                "SELECT package, version, day FROM releases"
-            ).fetchall()
-        }
-
-        advisories: dict[str, AdvisoryRecord] = {}
-        for adv_id, pkg, ranges_json, sev, lik, pub_day, exp_day in cur.execute(
-            "SELECT advisory_id, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories"
-        ).fetchall():
-            raw_ranges = json.loads(ranges_json)
-            ranges = tuple(
-                VersionRange(
-                    introduced=parse_version(r["introduced"]) if r["introduced"] is not None else None,
-                    fixed=parse_version(r["fixed"]) if r["fixed"] is not None else None,
-                )
-                for r in raw_ranges
-            )
-            advisories[adv_id] = AdvisoryRecord(
-                advisory_id=adv_id,
-                package=pkg,
-                ranges=ranges,
-                severity=sev,
-                likelihood=lik,
-                published_day=pub_day,
-                exploited_day=exp_day,
-            )
-
-        exposures: dict[tuple[str, str], ExposureRecord] = {}
-        for dep_id, adv_id, pkg, ver, opened_day, fix_by in cur.execute(
-            "SELECT deployment_id, advisory_id, package, version, opened_day, fix_by FROM exposures"
-        ).fetchall():
-            exposures[(dep_id, adv_id)] = ExposureRecord(
-                deployment_id=dep_id,
-                advisory_id=adv_id,
-                package=pkg,
-                version=ver,
-                opened_day=opened_day,
-                fix_by=fix_by,
-            )
-
-        plans: dict[int, PlanRecord] = {}
-        for day, slots, upgrades_json in cur.execute(
-            "SELECT day, slots, upgrades_json FROM plans"
-        ).fetchall():
-            plans[day] = PlanRecord(
-                day=day,
-                slots=slots,
-                upgrades=tuple(json.loads(upgrades_json)),
-            )
-
-        idempotency: dict[tuple[str, str], IdempotencyRecord] = {}
-        for caller_id, key, method, path, body_canonical, status_code, response_json in cur.execute(
-            "SELECT caller_id, key, method, path, body_canonical, status_code, response_json FROM idempotency"
-        ).fetchall():
-            idempotency[(caller_id, key)] = IdempotencyRecord(
-                caller_id=caller_id,
-                key=key,
-                method=method,
-                path=path,
-                body_canonical=body_canonical,
-                status_code=status_code,
-                response_json=response_json,
-            )
-
-        return LoadedSnapshot(
-            highest_accepted_day=highest_day,
-            teams=teams,
-            active_tokens=active_tokens,
-            used_tokens=used_tokens,
-            deployments=deployments,
-            releases=releases,
-            advisories=advisories,
-            exposures=exposures,
-            plans=plans,
-            idempotency=idempotency,
-        )
+        return snap
 
     def replace_all(self, snapshot: LoadedSnapshot) -> None:
-        """Atomically wipe and replace all persisted tables from a LoadedSnapshot."""
+        """Atomically replace persisted base snapshot, clear journal, and truncate WAL."""
+        payload_json = json.dumps(
+            _build_export_state_payload(snapshot),
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
         with self.transaction() as conn:
-            for table in (
-                "idempotency",
-                "plans",
-                "exposures",
-                "advisories",
-                "releases",
-                "deployment_packages",
-                "deployments",
-                "used_tokens",
-                "active_tokens",
-                "teams",
-            ):
-                conn.execute(f"DELETE FROM {table}")
-
+            conn.execute("DELETE FROM journal")
             conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_accepted_day', ?)",
-                (str(snapshot.highest_accepted_day),),
+                "INSERT OR REPLACE INTO snapshot_store (id, payload_json) VALUES (1, ?)",
+                (payload_json,),
             )
-            if snapshot.teams:
-                conn.executemany(
-                    "INSERT INTO teams (team_id) VALUES (?)",
-                    [(t,) for t in snapshot.teams],
-                )
-            if snapshot.active_tokens:
-                conn.executemany(
-                    "INSERT INTO active_tokens (caller_id, token) VALUES (?, ?)",
-                    list(snapshot.active_tokens.items()),
-                )
-            if snapshot.used_tokens:
-                conn.executemany(
-                    "INSERT INTO used_tokens (token) VALUES (?)",
-                    [(tok,) for tok in snapshot.used_tokens],
-                )
-            if snapshot.deployments:
-                conn.executemany(
-                    "INSERT INTO deployments (deployment_id, team_id, criticality, windows_json, last_scan_day) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    [
-                        (
-                            d.deployment_id,
-                            d.team_id,
-                            d.criticality,
-                            json.dumps(list(d.windows)),
-                            d.last_scan_day,
-                        )
-                        for d in snapshot.deployments.values()
-                    ],
-                )
-                pkg_rows = [
-                    (d.deployment_id, pkg, ver)
-                    for d in snapshot.deployments.values()
-                    for pkg, ver in d.packages.items()
-                ]
-                if pkg_rows:
-                    conn.executemany(
-                        "INSERT INTO deployment_packages (deployment_id, package, version) VALUES (?, ?, ?)",
-                        pkg_rows,
-                    )
-            if snapshot.releases:
-                conn.executemany(
-                    "INSERT INTO releases (package, version, day) VALUES (?, ?, ?)",
-                    [(pkg, ver, day) for (pkg, ver), day in snapshot.releases.items()],
-                )
-            if snapshot.advisories:
-                conn.executemany(
-                    "INSERT INTO advisories (advisory_id, package, ranges_json, severity, likelihood, published_day, exploited_day) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [
-                        (
-                            a.advisory_id,
-                            a.package,
-                            json.dumps([r.to_dict() for r in a.ranges]),
-                            a.severity,
-                            a.likelihood,
-                            a.published_day,
-                            a.exploited_day,
-                        )
-                        for a in snapshot.advisories.values()
-                    ],
-                )
-            if snapshot.exposures:
-                conn.executemany(
-                    "INSERT INTO exposures (deployment_id, advisory_id, package, version, opened_day, fix_by) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    [
-                        (
-                            e.deployment_id,
-                            e.advisory_id,
-                            e.package,
-                            e.version,
-                            e.opened_day,
-                            e.fix_by,
-                        )
-                        for e in snapshot.exposures.values()
-                    ],
-                )
-            if snapshot.plans:
-                conn.executemany(
-                    "INSERT INTO plans (day, slots, upgrades_json) VALUES (?, ?, ?)",
-                    [
-                        (p.day, p.slots, json.dumps(list(p.upgrades)))
-                        for p in snapshot.plans.values()
-                    ],
-                )
-            if snapshot.idempotency:
-                conn.executemany(
-                    "INSERT INTO idempotency (caller_id, key, method, path, body_canonical, status_code, response_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [
-                        (
-                            rec.caller_id,
-                            rec.key,
-                            rec.method,
-                            rec.path,
-                            rec.body_canonical,
-                            rec.status_code,
-                            rec.response_json,
-                        )
-                        for rec in snapshot.idempotency.values()
-                    ],
-                )
 
         # Checkpoint and truncate the WAL cleanly within the reset/import budget so
         # consecutive quarters never inherit uncheckpointed WAL growth or large freelists.
@@ -827,24 +752,20 @@ class Storage:
             self.checkpoint_truncate()
 
     @staticmethod
-    def write_highest_day(conn: sqlite3.Connection, day: int) -> None:
+    def append_event(
+        conn: sqlite3.Connection,
+        op: str,
+        payload: dict[str, Any],
+        *,
+        idem: IdempotencyRecord | None = None,
+        highest: int | None = None,
+    ) -> None:
+        """Append one atomic mutation record to the WAL journal."""
+        if idem is not None:
+            payload["idem"] = _encode_idem(idem)
+        if highest is not None:
+            payload["highest"] = highest
         conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_accepted_day', ?)",
-            (str(day),),
-        )
-
-    @staticmethod
-    def write_idempotency(conn: sqlite3.Connection, rec: IdempotencyRecord) -> None:
-        conn.execute(
-            "INSERT INTO idempotency (caller_id, key, method, path, body_canonical, status_code, response_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                rec.caller_id,
-                rec.key,
-                rec.method,
-                rec.path,
-                rec.body_canonical,
-                rec.status_code,
-                rec.response_json,
-            ),
+            "INSERT INTO journal (op, payload_json) VALUES (?, ?)",
+            (op, json.dumps(payload, separators=(",", ":"), ensure_ascii=False)),
         )

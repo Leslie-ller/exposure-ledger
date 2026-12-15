@@ -957,3 +957,89 @@ def test_scan_package_diff_persistence_across_restart(tmp_path: Path) -> None:
         ]
 
 
+def test_journal_replay_all_event_types_across_restart(tmp_path: Path) -> None:
+    """Verify append-only WAL journal replays every mutation & refusal faithfully."""
+    db_file = tmp_path / "journal_full.db"
+    wal_file = tmp_path / "journal_full.db-wal"
+    app = create_app(db_path=str(db_file))
+    with TestClient(app) as c:
+        assert c.post("/_test/reset", json=DEFAULT_RESET).status_code == 204
+        assert not wal_file.exists() or wal_file.stat().st_size == 0
+
+        # Releases (3 versions so exposure stays open on version bump then closes)
+        for ver in ("1.0.0", "1.1.0", "2.0.0"):
+            assert c.post(
+                "/releases",
+                headers=auth("tok-feed", f"j-rel-{ver}"),
+                json={"package": "libx", "version": ver, "day": 1},
+            ).status_code == 201
+
+        # Advisory + scan opening exposure + scan updating version within range
+        assert c.post(
+            "/advisories",
+            headers=auth("tok-feed", "j-adv-1"),
+            json={
+                "advisory_id": "ADV-J1",
+                "package": "libx",
+                "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+                "severity": 92,
+                "likelihood": 400,
+                "day": 1,
+            },
+        ).status_code == 201
+        assert c.post(
+            "/deployments/d1/scans",
+            headers=auth("tok-scanner", "j-sc-1"),
+            json={"day": 1, "packages": [{"package": "libx", "version": "1.0.0"}]},
+        ).status_code == 200
+        assert c.post(
+            "/deployments/d1/scans",
+            headers=auth("tok-scanner", "j-sc-2"),
+            json={"day": 2, "packages": [{"package": "libx", "version": "1.1.0"}]},
+        ).status_code == 200
+
+        # Exploited flag, deployment change, token rotation, plan, and persisted refusal
+        assert c.post(
+            "/advisories/ADV-J1/exploited",
+            headers=auth("tok-feed", "j-exp-1"),
+            json={"day": 3},
+        ).status_code == 200
+        assert c.post(
+            "/deployments/d1/changes",
+            headers=auth("tok-ops", "j-ch-1"),
+            json={"day": 3, "criticality": 5, "windows": [0, 3, 5]},
+        ).status_code == 200
+        assert c.post(
+            "/tokens",
+            headers=auth("tok-ops", "j-tok-1"),
+            json={"role": "feed", "token": "tok-feed-v2", "day": 3},
+        ).status_code == 200
+        assert c.post(
+            "/plans",
+            headers=auth("tok-ops", "j-plan-1"),
+            json={"day": 3, "slots": 5},
+        ).status_code == 201
+        # Persisted stale_time refusal
+        assert c.post(
+            "/releases",
+            headers=auth("tok-feed-v2", "j-refusal-1"),
+            json={"package": "libx", "version": "3.0.0", "day": 1},
+        ).status_code == 409
+
+        exported_before = c.get("/_test/export").json()
+
+    # Reopen from disk and assert byte-identical exported state & checksum
+    app2 = create_app(db_path=str(db_file))
+    with TestClient(app2) as c2:
+        assert not wal_file.exists() or wal_file.stat().st_size == 0
+        exported_after = c2.get("/_test/export").json()
+        assert exported_after == exported_before
+        # Replay persisted refusal after restart
+        assert c2.post(
+            "/releases",
+            headers=auth("tok-feed-v2", "j-refusal-1"),
+            json={"package": "libx", "version": "3.0.0", "day": 1},
+        ).status_code == 409
+
+
+

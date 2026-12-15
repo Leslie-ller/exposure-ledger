@@ -436,3 +436,150 @@ def test_scale_latency_under_budget() -> None:
         assert_rules_3_and_4(ctx, plan)
         assert len(plan) == slots
         assert elapsed_ms < 400.0, f"build_plan(slots={slots}) took {elapsed_ms:.1f} ms (>= 400 ms)"
+
+
+def test_partial_close_and_regression_net_value_selection() -> None:
+    """When no clean release exists, pick highest net-value newer release and preserve Rule 4."""
+    # libp releases: 1.0.0, 1.1.0, 1.2.0, 1.3.0
+    # A1 (sev 70): [1.0.0, 1.1.0) -> currently open on d1
+    # A2 (sev 95, exploited): [1.1.0, 1.2.0) -> severe regression on 1.1.0
+    # A3 (sev 25): [1.2.0, None) -> mild regression on 1.2.0 and 1.3.0 (no clean release exists)
+    # Engine must choose 1.3.0 (newest release with mild A3 regression, avoiding severe A2 at 1.1.0).
+    dep = PlanDeployment("d1", "t1", 5, frozenset({0}), {"libp": "1.0.0"})
+    advs = [
+        PlanAdvisory("A1", "libp", (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),), 70, 100, 0, None),
+        PlanAdvisory("A2", "libp", (VersionRange(parse_version("1.1.0"), parse_version("1.2.0")),), 95, 900, 0, 0),
+        PlanAdvisory("A3", "libp", (VersionRange(parse_version("1.2.0"), None),), 25, 10, 0, None),
+    ]
+    ctx = _make_ctx(
+        day=0,
+        slots=1,
+        deployments=[dep],
+        advisories=advs,
+        releases={"libp": ["1.0.0", "1.1.0", "1.2.0", "1.3.0"]},
+    )
+    plan = build_plan(ctx)
+    assert_rules_3_and_4(ctx, plan)
+    assert plan == [PlannedUpgrade("d1", "libp", "1.3.0")]
+
+
+def test_determinism_mixed_clean_and_partial_permutations() -> None:
+    """Permuting deployments, advisories, and open_exposures yields bit-for-bit identical plans."""
+    deployments = [
+        PlanDeployment(
+            f"d{i:02d}",
+            f"t{i % 3}",
+            (i % 5) + 1,
+            frozenset({0, 3}) if i % 2 else frozenset(range(7)),
+            {"clean_pkg": f"1.{i % 3}.0", "part_pkg": "1.0.0", "spare_pkg": "1.0.0"},
+        )
+        for i in range(18)
+    ]
+    advisories = [
+        PlanAdvisory("C1", "clean_pkg", (VersionRange((1, 0, 0), (1, 3, 0)),), 75, 400, 0, None),
+        PlanAdvisory("C2", "clean_pkg", (VersionRange((1, 0, 0), (1, 4, 0)),), 92, 600, 1, 2),
+        PlanAdvisory("P1", "part_pkg", (VersionRange((1, 0, 0), (1, 2, 0)),), 85, 300, 0, None),
+        PlanAdvisory("P2", "part_pkg", (VersionRange((1, 0, 0), (1, 1, 0)),), 60, 200, 0, None),
+        PlanAdvisory("P3", "part_pkg", (VersionRange((1, 2, 0), None),), 30, 50, 0, None),
+        PlanAdvisory("P4", "part_pkg", (VersionRange((1, 1, 0), (1, 2, 0)),), 95, 800, 0, 0),
+    ]
+    releases = {
+        "clean_pkg": ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0"],
+        "part_pkg": ["1.0.0", "1.1.0", "1.2.0", "1.3.0"],
+        "spare_pkg": ["1.0.0", "1.1.0", "1.2.0"],
+    }
+
+    for slots in (4, 12, 50):
+        ctx_base = _make_ctx(
+            day=7,
+            slots=slots,
+            deployments=deployments,
+            advisories=advisories,
+            releases=releases,
+        )
+        plan_base = build_plan(ctx_base)
+        assert_rules_3_and_4(ctx_base, plan_base)
+
+        # Reverse orderings and rotate open_exposures
+        exps_list = list(ctx_base.open_exposures)
+        ctx_perm = PlanningContext(
+            day=ctx_base.day,
+            slots=ctx_base.slots,
+            deployments=dict(reversed(list(ctx_base.deployments.items()))),
+            advisories=dict(reversed(list(ctx_base.advisories.items()))),
+            open_exposures=tuple(exps_list[len(exps_list) // 3 :] + list(reversed(exps_list[: len(exps_list) // 3]))),
+            releases=ctx_base.releases,
+            version_tuples=ctx_base.version_tuples,
+        )
+        plan_perm = build_plan(ctx_perm)
+        assert plan_perm == plan_base
+
+
+def test_extreme_stage1_scale_latency_and_determinism() -> None:
+    """Max Stage-1 scale (300 deps, 100 pkgs, 3000 releases, 600 advs) stays well under 200 ms."""
+    num_pkgs = 100
+    releases: dict[str, list[str]] = {
+        f"lib{p:03d}": [f"1.{v}.0" for v in range(30)]
+        for p in range(num_pkgs)
+    }
+    deployments = [
+        PlanDeployment(
+            deployment_id=f"d{d:03d}",
+            team_id=f"t{d % 20:02d}",
+            criticality=(d % 5) + 1,
+            windows=frozenset({d % 7, (d + 3) % 7}) if d % 3 else frozenset(range(7)),
+            packages={f"lib{(d * 7 + k) % num_pkgs:03d}": f"1.{k % 5}.0" for k in range(30)},
+        )
+        for d in range(300)
+    ]
+    advisories = [
+        PlanAdvisory(
+            advisory_id=f"ADV-{a:04d}",
+            package=f"lib{a % num_pkgs:03d}",
+            ranges=(
+                VersionRange(
+                    parse_version("1.0.0"),
+                    None if a % 47 == 0 else parse_version(f"1.{(a % 20) + 2}.0"),
+                ),
+            ),
+            severity=20 + (a % 80),
+            likelihood=(a * 37) % 1001,
+            published_day=a % 60,
+            exploited_day=(a % 60) + 2 if a % 11 == 0 else None,
+        )
+        for a in range(600)
+    ]
+    base_ctx = _make_ctx(
+        day=70,
+        slots=36,
+        deployments=deployments,
+        advisories=advisories,
+        releases=releases,
+    )
+    for slots in (36, 100, 1000):
+        ctx = PlanningContext(
+            day=base_ctx.day,
+            slots=slots,
+            deployments=base_ctx.deployments,
+            advisories=base_ctx.advisories,
+            open_exposures=base_ctx.open_exposures,
+            releases=base_ctx.releases,
+            version_tuples=base_ctx.version_tuples,
+        )
+        t0 = time.monotonic()
+        plan = build_plan(ctx)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert_rules_3_and_4(ctx, plan)
+        assert len(plan) == slots
+        assert elapsed_ms < 200.0, f"build_plan(max-scale, slots={slots}) took {elapsed_ms:.1f} ms"
+
+        ctx_rev = PlanningContext(
+            day=ctx.day,
+            slots=ctx.slots,
+            deployments=dict(reversed(list(ctx.deployments.items()))),
+            advisories=dict(reversed(list(ctx.advisories.items()))),
+            open_exposures=tuple(reversed(ctx.open_exposures)),
+            releases=ctx.releases,
+            version_tuples=ctx.version_tuples,
+        )
+        assert build_plan(ctx_rev) == plan

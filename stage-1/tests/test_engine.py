@@ -1,4 +1,4 @@
-"""Unit and invariant tests for the Stage-1 patch planning engine."""
+"""Unit, invariant, optimization-property, and latency tests for the Stage-1 engine."""
 
 from __future__ import annotations
 
@@ -104,8 +104,6 @@ def assert_rules_3_and_4(ctx: PlanningContext, upgrades: list[PlannedUpgrade]) -
         assert pair not in seen_pairs, f"duplicate upgrade for {pair}"
         seen_pairs.add(pair)
 
-    # Rule 4 completeness: if len(upgrades) < slots, no remaining in-window (dep, pkg)
-    # has any newer released version closing an open exposure.
     if len(upgrades) < ctx.slots:
         for exp in ctx.open_exposures:
             pair = (exp.deployment_id, exp.package)
@@ -148,6 +146,7 @@ def test_empty_and_zero_slots() -> None:
     )
     assert build_plan(ctx_zero) == []
 
+    # Already on latest release with no advisories -> empty plan
     ctx_no_exp = _make_ctx(
         day=0,
         slots=10,
@@ -164,7 +163,6 @@ def test_window_and_unfixable_filtering() -> None:
     dep_in = PlanDeployment("d1", "t1", 3, frozenset({2}), {"liba": "1.0.0", "libb": "1.0.0"})
     dep_out = PlanDeployment("d2", "t1", 5, frozenset({0, 1}), {"liba": "1.0.0"})
 
-    # liba is fixable (1.1.0 is outside range); libb has fixed=None (unfixable)
     adv_a = PlanAdvisory(
         "A1",
         "liba",
@@ -194,20 +192,29 @@ def test_window_and_unfixable_filtering() -> None:
     assert_rules_3_and_4(ctx, plan)
     assert any(u.deployment_id == "d1" and u.package == "liba" and u.version == "1.1.0" for u in plan)
     assert all(u.deployment_id != "d2" for u in plan)
+    # libb has no clean release (A2 covers [1.0.0, None)), so should not be upgraded
+    assert all(u.package != "libb" for u in plan)
 
 
-def test_multi_range_advisory_gap_handling() -> None:
-    # Advisory affects [1.0.0, 1.2.0) and [1.3.0, 1.5.0); 1.2.0 and 1.5.0 are safe.
+def test_multi_range_and_regression_avoidance() -> None:
+    # A1 affects [1.0.0, 1.2.0); A2 affects [1.2.0, 1.4.0); 1.4.0 and 1.5.0 are clean.
+    # Engine must jump to latest clean 1.5.0 instead of regressing into A2 at 1.2.0.
     dep = PlanDeployment("d1", "t1", 4, frozenset({0}), {"libx": "1.0.0"})
-    adv = PlanAdvisory(
+    adv1 = PlanAdvisory(
         "A1",
         "libx",
-        (
-            VersionRange(parse_version("1.0.0"), parse_version("1.2.0")),
-            VersionRange(parse_version("1.3.0"), parse_version("1.5.0")),
-        ),
+        (VersionRange(parse_version("1.0.0"), parse_version("1.2.0")),),
         85,
         200,
+        0,
+        None,
+    )
+    adv2 = PlanAdvisory(
+        "A2",
+        "libx",
+        (VersionRange(parse_version("1.2.0"), parse_version("1.4.0")),),
+        90,
+        500,
         0,
         None,
     )
@@ -215,53 +222,138 @@ def test_multi_range_advisory_gap_handling() -> None:
         day=0,
         slots=1,
         deployments=[dep],
-        advisories=[adv],
+        advisories=[adv1, adv2],
         releases={"libx": ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0"]},
     )
     plan = build_plan(ctx)
     assert_rules_3_and_4(ctx, plan)
-    assert len(plan) == 1
-    assert plan[0].version in ("1.2.0", "1.5.0")
+    assert plan == [PlannedUpgrade("d1", "libx", "1.5.0")]
+
+
+def test_multi_advisory_bundling_beats_single_higher_advisory() -> None:
+    # d1/liba has 3 open exposures (sev 60 each -> combined 5*180 = 900);
+    # d2/libb has 1 open exposure (sev 95 -> 5*95 = 475, same window & deadline band).
+    # With 1 slot, engine must prefer d1/liba (closing all 3 exposures in 1 slot!).
+    deps = [
+        PlanDeployment("d1", "t1", 5, frozenset(range(7)), {"liba": "1.0.0"}),
+        PlanDeployment("d2", "t1", 5, frozenset(range(7)), {"libb": "1.0.0"}),
+    ]
+    advs = [
+        PlanAdvisory("A1", "liba", (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),), 60, 10, 0, None),
+        PlanAdvisory("A2", "liba", (VersionRange(parse_version("1.0.0"), parse_version("1.2.0")),), 60, 10, 0, None),
+        PlanAdvisory("A3", "liba", (VersionRange(parse_version("1.0.0"), parse_version("1.3.0")),), 60, 10, 0, None),
+        PlanAdvisory("B1", "libb", (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),), 75, 10, 0, None),
+    ]
+    ctx = _make_ctx(
+        day=0,
+        slots=1,
+        deployments=deps,
+        advisories=advs,
+        releases={"liba": ["1.0.0", "1.1.0", "1.2.0", "1.3.0"], "libb": ["1.0.0", "1.1.0"]},
+    )
+    plan = build_plan(ctx)
+    assert_rules_3_and_4(ctx, plan)
+    assert plan == [PlannedUpgrade("d1", "liba", "1.3.0")]
+
+
+def test_window_scarcity_and_overdue_cliff_prioritization() -> None:
+    # d_daily has daily windows [0..6], crit=4, sev=80 (320/day), fix_by=30.
+    # d_weekly has 1 window/week [0], crit=4, sev=90 (360/day today, jumps to 1800/day after fix_by=2!).
+    # With 1 slot today (day 0), rolling-horizon dual must patch d_weekly today and defer d_daily to day 1.
+    deps = [
+        PlanDeployment("d_daily", "t1", 4, frozenset(range(7)), {"liba": "1.0.0"}),
+        PlanDeployment("d_weekly", "t1", 4, frozenset({0}), {"libb": "1.0.0"}),
+    ]
+    advs = [
+        PlanAdvisory("A_daily", "liba", (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),), 85, 0, 0, None),
+        PlanAdvisory("A_weekly", "libb", (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),), 90, 0, 0, None),
+    ]
+    exps = [
+        PlanExposure("d_daily", "A_daily", "liba", "1.0.0", opened_day=0, fix_by=30),
+        PlanExposure("d_weekly", "A_weekly", "libb", "1.0.0", opened_day=0, fix_by=2),
+    ]
+    ctx = _make_ctx(
+        day=0,
+        slots=1,
+        deployments=deps,
+        advisories=advs,
+        releases={"liba": ["1.0.0", "1.1.0"], "libb": ["1.0.0", "1.1.0"]},
+        open_exposures=exps,
+    )
+    plan = build_plan(ctx)
+    assert_rules_3_and_4(ctx, plan)
+    assert plan == [PlannedUpgrade("d_weekly", "libb", "1.1.0")]
+
+
+def test_likelihood_prioritization_on_equal_current_weight() -> None:
+    # Identical severity/criticality/windows/fix_by, but A_high has likelihood=900 vs A_low=1.
+    deps = [
+        PlanDeployment("d1", "t1", 4, frozenset({0}), {"liba": "1.0.0"}),
+        PlanDeployment("d2", "t1", 4, frozenset({0}), {"libb": "1.0.0"}),
+    ]
+    advs = [
+        PlanAdvisory("A_low", "liba", (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),), 80, 1, 0, None),
+        PlanAdvisory("A_high", "libb", (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),), 80, 900, 0, None),
+    ]
+    ctx = _make_ctx(
+        day=0,
+        slots=1,
+        deployments=deps,
+        advisories=advs,
+        releases={"liba": ["1.0.0", "1.1.0"], "libb": ["1.0.0", "1.1.0"]},
+    )
+    plan = build_plan(ctx)
+    assert_rules_3_and_4(ctx, plan)
+    assert plan == [PlannedUpgrade("d2", "libb", "1.1.0")]
+
+
+def test_spare_slots_proactive_upgrade_preserves_rule_4() -> None:
+    # d1 runs liba (exposed) and libb (outdated but clean). With 2 slots, must close liba and may
+    # proactively upgrade libb to 1.2.0.
+    dep = PlanDeployment("d1", "t1", 5, frozenset({0}), {"liba": "1.0.0", "libb": "1.0.0"})
+    adv = PlanAdvisory("A1", "liba", (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),), 75, 100, 0, None)
+    ctx = _make_ctx(
+        day=0,
+        slots=2,
+        deployments=[dep],
+        advisories=[adv],
+        releases={"liba": ["1.0.0", "1.1.0"], "libb": ["1.0.0", "1.1.0", "1.2.0"]},
+    )
+    plan = build_plan(ctx)
+    assert_rules_3_and_4(ctx, plan)
+    assert PlannedUpgrade("d1", "liba", "1.1.0") in plan
+    assert PlannedUpgrade("d1", "libb", "1.2.0") in plan
 
 
 def test_determinism_and_non_mutation() -> None:
     deployments = [
-        PlanDeployment(f"d{i:02d}", "t1", (i % 5) + 1, frozenset({0, 3}), {"lib1": "1.0.0", "lib2": "1.0.0"})
-        for i in range(10)
+        PlanDeployment(
+            f"d{i:02d}",
+            "t1",
+            (i % 5) + 1,
+            frozenset({0, 3}) if i % 2 else frozenset(range(7)),
+            {"lib1": "1.0.0", "lib2": "1.0.0"},
+        )
+        for i in range(12)
     ]
     advisories = [
-        PlanAdvisory(
-            "A1",
-            "lib1",
-            (VersionRange(parse_version("1.0.0"), parse_version("1.2.0")),),
-            75,
-            300,
-            0,
-            None,
-        ),
-        PlanAdvisory(
-            "A2",
-            "lib2",
-            (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),),
-            92,
-            600,
-            0,
-            0,
-        ),
+        PlanAdvisory("A1", "lib1", (VersionRange(parse_version("1.0.0"), parse_version("1.2.0")),), 75, 300, 0, None),
+        PlanAdvisory("A2", "lib2", (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),), 92, 600, 0, 0),
+        PlanAdvisory("A3", "lib1", (VersionRange(parse_version("1.0.0"), parse_version("1.3.0")),), 55, 100, 1, None),
     ]
     ctx1 = _make_ctx(
         day=7,
         slots=5,
         deployments=deployments,
         advisories=advisories,
-        releases={"lib1": ["1.0.0", "1.1.0", "1.2.0"], "lib2": ["1.0.0", "1.1.0"]},
+        releases={"lib1": ["1.0.0", "1.1.0", "1.2.0", "1.3.0"], "lib2": ["1.0.0", "1.1.0"]},
     )
-    # Reverse open_exposures order to verify order-independence
+    # Reverse open_exposures, deployments, and advisories insertion orders
     ctx2 = PlanningContext(
         day=ctx1.day,
         slots=ctx1.slots,
-        deployments=ctx1.deployments,
-        advisories=ctx1.advisories,
+        deployments=dict(reversed(list(ctx1.deployments.items()))),
+        advisories=dict(reversed(list(ctx1.advisories.items()))),
         open_exposures=tuple(reversed(ctx1.open_exposures)),
         releases=ctx1.releases,
         version_tuples=ctx1.version_tuples,
@@ -275,7 +367,6 @@ def test_determinism_and_non_mutation() -> None:
 
 
 def test_matches_baseline_contract_on_tie_order() -> None:
-    # Verify baseline_plan itself satisfies rules 3 & 4
     deps = [
         PlanDeployment("d2", "t1", 3, frozenset({0}), {"liba": "1.0.0"}),
         PlanDeployment("d1", "t1", 3, frozenset({0}), {"liba": "1.0.0"}),
@@ -297,11 +388,13 @@ def test_matches_baseline_contract_on_tie_order() -> None:
         releases={"liba": ["1.0.0", "1.1.0"]},
     )
     assert_rules_3_and_4(ctx, baseline_plan(ctx))
-    assert_rules_3_and_4(ctx, build_plan(ctx))
+    plan = build_plan(ctx)
+    assert_rules_3_and_4(ctx, plan)
+    assert plan == [PlannedUpgrade("d1", "liba", "1.1.0")]
 
 
 def test_scale_latency_under_budget() -> None:
-    """300 deployments x 30 packages, 600 advisories must plan well under 400 ms."""
+    """300 deployments x 30 packages, 600 advisories must plan well under 400 ms at slots=50 and slots=500."""
     num_pkgs = 100
     releases: dict[str, list[str]] = {
         f"lib{p:03d}": [f"1.{v}.0" for v in range(15)]
@@ -329,16 +422,17 @@ def test_scale_latency_under_budget() -> None:
         )
         for a in range(600)
     ]
-    ctx = _make_ctx(
-        day=70,
-        slots=50,
-        deployments=deployments,
-        advisories=advisories,
-        releases=releases,
-    )
-    t0 = time.monotonic()
-    plan = build_plan(ctx)
-    elapsed_ms = (time.monotonic() - t0) * 1000.0
-    assert_rules_3_and_4(ctx, plan)
-    assert len(plan) == 50
-    assert elapsed_ms < 400.0, f"build_plan took {elapsed_ms:.1f} ms (>= 400 ms budget)"
+    for slots in (50, 500):
+        ctx = _make_ctx(
+            day=70,
+            slots=slots,
+            deployments=deployments,
+            advisories=advisories,
+            releases=releases,
+        )
+        t0 = time.monotonic()
+        plan = build_plan(ctx)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert_rules_3_and_4(ctx, plan)
+        assert len(plan) == slots
+        assert elapsed_ms < 400.0, f"build_plan(slots={slots}) took {elapsed_ms:.1f} ms (>= 400 ms)"

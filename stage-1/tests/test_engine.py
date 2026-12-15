@@ -1,0 +1,344 @@
+"""Unit and invariant tests for the Stage-1 patch planning engine."""
+
+from __future__ import annotations
+
+import copy
+import time
+from typing import Optional
+
+from app.engine import build_plan
+from app.models import (
+    VersionRange,
+    compute_fix_by,
+    is_in_window,
+    parse_version,
+    version_in_ranges,
+)
+from app.planner_contract import (
+    PlanAdvisory,
+    PlanDeployment,
+    PlanExposure,
+    PlannedUpgrade,
+    PlanningContext,
+    baseline_plan,
+)
+
+
+def _make_ctx(
+    *,
+    day: int,
+    slots: int,
+    deployments: list[PlanDeployment],
+    advisories: list[PlanAdvisory],
+    releases: dict[str, list[str]],
+    open_exposures: Optional[list[PlanExposure]] = None,
+) -> PlanningContext:
+    """Build a valid PlanningContext with sorted releases and version_tuples cache."""
+    version_tuples: dict[str, tuple[int, int, int]] = {}
+    sorted_releases: dict[str, tuple[str, ...]] = {}
+    for pkg, vers in releases.items():
+        for v in vers:
+            version_tuples[v] = parse_version(v)
+        sorted_releases[pkg] = tuple(sorted(set(vers), key=lambda v: version_tuples[v]))
+
+    for dep in deployments:
+        for v in dep.packages.values():
+            version_tuples.setdefault(v, parse_version(v))
+
+    dep_map = {d.deployment_id: d for d in deployments}
+    adv_map = {a.advisory_id: a for a in advisories}
+
+    if open_exposures is None:
+        computed: list[PlanExposure] = []
+        for dep in deployments:
+            for adv in advisories:
+                running = dep.packages.get(adv.package)
+                if running is None:
+                    continue
+                if version_in_ranges(version_tuples[running], adv.ranges):
+                    opened = adv.published_day
+                    computed.append(
+                        PlanExposure(
+                            deployment_id=dep.deployment_id,
+                            advisory_id=adv.advisory_id,
+                            package=adv.package,
+                            version=running,
+                            opened_day=opened,
+                            fix_by=compute_fix_by(opened, adv.severity),
+                        )
+                    )
+        open_exposures = computed
+
+    return PlanningContext(
+        day=day,
+        slots=slots,
+        deployments=dep_map,
+        advisories=adv_map,
+        open_exposures=tuple(open_exposures),
+        releases=sorted_releases,
+        version_tuples=version_tuples,
+    )
+
+
+def assert_rules_3_and_4(ctx: PlanningContext, upgrades: list[PlannedUpgrade]) -> None:
+    """Verify every Stage-1 Rule 3 and Rule 4 postcondition on a plan."""
+    assert len(upgrades) <= ctx.slots, f"exceeded slots: {len(upgrades)} > {ctx.slots}"
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for upg in upgrades:
+        assert upg.deployment_id in ctx.deployments, f"unknown deployment {upg.deployment_id}"
+        dep = ctx.deployments[upg.deployment_id]
+        assert is_in_window(ctx.day, dep.windows), (
+            f"deployment {upg.deployment_id} outside windows {dep.windows} on day {ctx.day}"
+        )
+        assert upg.package in dep.packages, (
+            f"deployment {upg.deployment_id} does not run {upg.package}"
+        )
+        running_ver = dep.packages[upg.package]
+        pkg_releases = ctx.releases.get(upg.package, ())
+        assert upg.version in pkg_releases, f"version {upg.version} not released for {upg.package}"
+        assert ctx.version_tuples[upg.version] > ctx.version_tuples[running_ver], (
+            f"target {upg.version} not newer than running {running_ver}"
+        )
+        pair = (upg.deployment_id, upg.package)
+        assert pair not in seen_pairs, f"duplicate upgrade for {pair}"
+        seen_pairs.add(pair)
+
+    # Rule 4 completeness: if len(upgrades) < slots, no remaining in-window (dep, pkg)
+    # has any newer released version closing an open exposure.
+    if len(upgrades) < ctx.slots:
+        for exp in ctx.open_exposures:
+            pair = (exp.deployment_id, exp.package)
+            if pair in seen_pairs:
+                continue
+            dep = ctx.deployments[exp.deployment_id]
+            if not is_in_window(ctx.day, dep.windows):
+                continue
+            running_ver = dep.packages.get(exp.package)
+            if running_ver is None:
+                continue
+            running_t = ctx.version_tuples[running_ver]
+            adv = ctx.advisories[exp.advisory_id]
+            for rel_ver in ctx.releases.get(exp.package, ()):
+                rel_t = ctx.version_tuples[rel_ver]
+                if rel_t > running_t and not version_in_ranges(rel_t, adv.ranges):
+                    raise AssertionError(
+                        f"Rule 4 violated: unused slots ({len(upgrades)}/{ctx.slots}) "
+                        f"while {pair}->{rel_ver} closes {exp.advisory_id}"
+                    )
+
+
+def test_empty_and_zero_slots() -> None:
+    dep = PlanDeployment("d1", "t1", 5, frozenset({0, 1, 2, 3, 4, 5, 6}), {"libz": "1.0.0"})
+    adv = PlanAdvisory(
+        "A1",
+        "libz",
+        (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),),
+        95,
+        800,
+        0,
+        0,
+    )
+    ctx_zero = _make_ctx(
+        day=0,
+        slots=0,
+        deployments=[dep],
+        advisories=[adv],
+        releases={"libz": ["1.0.0", "1.1.0"]},
+    )
+    assert build_plan(ctx_zero) == []
+
+    ctx_no_exp = _make_ctx(
+        day=0,
+        slots=10,
+        deployments=[dep],
+        advisories=[],
+        releases={"libz": ["1.0.0"]},
+    )
+    plan = build_plan(ctx_no_exp)
+    assert_rules_3_and_4(ctx_no_exp, plan)
+    assert plan == []
+
+
+def test_window_and_unfixable_filtering() -> None:
+    dep_in = PlanDeployment("d1", "t1", 3, frozenset({2}), {"liba": "1.0.0", "libb": "1.0.0"})
+    dep_out = PlanDeployment("d2", "t1", 5, frozenset({0, 1}), {"liba": "1.0.0"})
+
+    # liba is fixable (1.1.0 is outside range); libb has fixed=None (unfixable)
+    adv_a = PlanAdvisory(
+        "A1",
+        "liba",
+        (VersionRange(None, parse_version("1.1.0")),),
+        80,
+        100,
+        0,
+        None,
+    )
+    adv_b = PlanAdvisory(
+        "A2",
+        "libb",
+        (VersionRange(parse_version("1.0.0"), None),),
+        100,
+        900,
+        0,
+        0,
+    )
+    ctx = _make_ctx(
+        day=9,  # 9 % 7 == 2
+        slots=5,
+        deployments=[dep_in, dep_out],
+        advisories=[adv_a, adv_b],
+        releases={"liba": ["1.0.0", "1.1.0"], "libb": ["1.0.0", "1.1.0"]},
+    )
+    plan = build_plan(ctx)
+    assert_rules_3_and_4(ctx, plan)
+    assert any(u.deployment_id == "d1" and u.package == "liba" and u.version == "1.1.0" for u in plan)
+    assert all(u.deployment_id != "d2" for u in plan)
+
+
+def test_multi_range_advisory_gap_handling() -> None:
+    # Advisory affects [1.0.0, 1.2.0) and [1.3.0, 1.5.0); 1.2.0 and 1.5.0 are safe.
+    dep = PlanDeployment("d1", "t1", 4, frozenset({0}), {"libx": "1.0.0"})
+    adv = PlanAdvisory(
+        "A1",
+        "libx",
+        (
+            VersionRange(parse_version("1.0.0"), parse_version("1.2.0")),
+            VersionRange(parse_version("1.3.0"), parse_version("1.5.0")),
+        ),
+        85,
+        200,
+        0,
+        None,
+    )
+    ctx = _make_ctx(
+        day=0,
+        slots=1,
+        deployments=[dep],
+        advisories=[adv],
+        releases={"libx": ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0"]},
+    )
+    plan = build_plan(ctx)
+    assert_rules_3_and_4(ctx, plan)
+    assert len(plan) == 1
+    assert plan[0].version in ("1.2.0", "1.5.0")
+
+
+def test_determinism_and_non_mutation() -> None:
+    deployments = [
+        PlanDeployment(f"d{i:02d}", "t1", (i % 5) + 1, frozenset({0, 3}), {"lib1": "1.0.0", "lib2": "1.0.0"})
+        for i in range(10)
+    ]
+    advisories = [
+        PlanAdvisory(
+            "A1",
+            "lib1",
+            (VersionRange(parse_version("1.0.0"), parse_version("1.2.0")),),
+            75,
+            300,
+            0,
+            None,
+        ),
+        PlanAdvisory(
+            "A2",
+            "lib2",
+            (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),),
+            92,
+            600,
+            0,
+            0,
+        ),
+    ]
+    ctx1 = _make_ctx(
+        day=7,
+        slots=5,
+        deployments=deployments,
+        advisories=advisories,
+        releases={"lib1": ["1.0.0", "1.1.0", "1.2.0"], "lib2": ["1.0.0", "1.1.0"]},
+    )
+    # Reverse open_exposures order to verify order-independence
+    ctx2 = PlanningContext(
+        day=ctx1.day,
+        slots=ctx1.slots,
+        deployments=ctx1.deployments,
+        advisories=ctx1.advisories,
+        open_exposures=tuple(reversed(ctx1.open_exposures)),
+        releases=ctx1.releases,
+        version_tuples=ctx1.version_tuples,
+    )
+    before_packages = copy.deepcopy({k: d.packages for k, d in ctx1.deployments.items()})
+    plan1 = build_plan(ctx1)
+    plan2 = build_plan(ctx2)
+    assert plan1 == plan2
+    assert_rules_3_and_4(ctx1, plan1)
+    assert {k: d.packages for k, d in ctx1.deployments.items()} == before_packages
+
+
+def test_matches_baseline_contract_on_tie_order() -> None:
+    # Verify baseline_plan itself satisfies rules 3 & 4
+    deps = [
+        PlanDeployment("d2", "t1", 3, frozenset({0}), {"liba": "1.0.0"}),
+        PlanDeployment("d1", "t1", 3, frozenset({0}), {"liba": "1.0.0"}),
+    ]
+    adv = PlanAdvisory(
+        "A1",
+        "liba",
+        (VersionRange(parse_version("1.0.0"), parse_version("1.1.0")),),
+        70,
+        50,
+        0,
+        None,
+    )
+    ctx = _make_ctx(
+        day=0,
+        slots=1,
+        deployments=deps,
+        advisories=[adv],
+        releases={"liba": ["1.0.0", "1.1.0"]},
+    )
+    assert_rules_3_and_4(ctx, baseline_plan(ctx))
+    assert_rules_3_and_4(ctx, build_plan(ctx))
+
+
+def test_scale_latency_under_budget() -> None:
+    """300 deployments x 30 packages, 600 advisories must plan well under 400 ms."""
+    num_pkgs = 100
+    releases: dict[str, list[str]] = {
+        f"lib{p:03d}": [f"1.{v}.0" for v in range(15)]
+        for p in range(num_pkgs)
+    }
+    deployments = [
+        PlanDeployment(
+            deployment_id=f"d{d:03d}",
+            team_id=f"t{d % 20:02d}",
+            criticality=(d % 5) + 1,
+            windows=frozenset({d % 7, (d + 3) % 7}) if d % 3 else frozenset(range(7)),
+            packages={f"lib{(d * 7 + k) % num_pkgs:03d}": f"1.{k % 5}.0" for k in range(30)},
+        )
+        for d in range(300)
+    ]
+    advisories = [
+        PlanAdvisory(
+            advisory_id=f"ADV-{a:04d}",
+            package=f"lib{a % num_pkgs:03d}",
+            ranges=(VersionRange(parse_version("1.0.0"), parse_version(f"1.{(a % 10) + 2}.0")),),
+            severity=20 + (a % 80),
+            likelihood=(a * 37) % 1001,
+            published_day=a % 60,
+            exploited_day=(a % 60) + 2 if a % 11 == 0 else None,
+        )
+        for a in range(600)
+    ]
+    ctx = _make_ctx(
+        day=70,
+        slots=50,
+        deployments=deployments,
+        advisories=advisories,
+        releases=releases,
+    )
+    t0 = time.monotonic()
+    plan = build_plan(ctx)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert_rules_3_and_4(ctx, plan)
+    assert len(plan) == 50
+    assert elapsed_ms < 400.0, f"build_plan took {elapsed_ms:.1f} ms (>= 400 ms budget)"

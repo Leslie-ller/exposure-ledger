@@ -1,0 +1,465 @@
+"""Strict request schema, header, query validation, and canonical API errors."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Mapping, Optional
+
+from app.models import (
+    VersionRange,
+    is_valid_id,
+    is_valid_package,
+    parse_version,
+)
+
+INT_STR_RE = re.compile(r"\A-?[0-9]+\Z", re.ASCII)
+
+
+class ApiError(Exception):
+    """Structured HTTP error matching the Stage-1 error envelope (§4)."""
+
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+
+    def to_dict(self) -> dict[str, dict[str, str]]:
+        return {"error": {"code": self.code, "message": self.message}}
+
+
+def validation_error(message: str) -> ApiError:
+    return ApiError(422, "validation_failed", message)
+
+
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"disallowed JSON constant: {val}")
+
+
+def parse_json_object(raw_body: bytes) -> dict[str, Any]:
+    """Strictly parse a UTF-8 JSON object, rejecting non-objects and NaN/Infinity."""
+    try:
+        text = raw_body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise validation_error("request body must be valid UTF-8") from exc
+
+    try:
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise validation_error("request body must be valid JSON") from exc
+
+    if not isinstance(parsed, dict):
+        raise validation_error("request body must be a JSON object")
+    return parsed
+
+
+def canonical_json(data: Any) -> str:
+    """Deterministic compact JSON encoding for body equality and digesting."""
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def require_exact_keys(
+    obj: dict[str, Any],
+    required: set[str],
+    optional: Optional[set[str]] = None,
+    context: str = "body",
+) -> None:
+    allowed = required | (optional or set())
+    keys = set(obj.keys())
+    extra = keys - allowed
+    if extra:
+        raise validation_error(f"unknown field(s) in {context}: {', '.join(sorted(extra))}")
+    missing = required - keys
+    if missing:
+        raise validation_error(f"missing required field(s) in {context}: {', '.join(sorted(missing))}")
+
+
+def require_strict_int(
+    value: Any,
+    field_name: str,
+    *,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise validation_error(f"{field_name} must be an integer")
+    if min_val is not None and value < min_val:
+        raise validation_error(f"{field_name} must be >= {min_val}")
+    if max_val is not None and value > max_val:
+        raise validation_error(f"{field_name} must be <= {max_val}")
+    return value
+
+
+def require_non_empty_token(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or len(value) == 0 or value.strip() == "":
+        raise validation_error(f"{field_name} must be a non-empty string")
+    if "\r" in value or "\n" in value:
+        raise validation_error(f"{field_name} contains invalid control characters")
+    return value
+
+
+def require_valid_id(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not is_valid_id(value):
+        raise validation_error(f"{field_name} is not a valid id")
+    return value
+
+
+def require_valid_package(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not is_valid_package(value):
+        raise validation_error(f"{field_name} is not a valid package name")
+    return value
+
+
+def require_valid_version(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise validation_error(f"{field_name} must be a version string")
+    try:
+        parse_version(value)
+    except ValueError as exc:
+        raise validation_error(f"{field_name} is not a valid version") from exc
+    return value
+
+
+def require_windows(value: Any, field_name: str = "windows") -> tuple[int, ...]:
+    if not isinstance(value, list) or len(value) == 0:
+        raise validation_error(f"{field_name} must be a non-empty list of integers")
+    seen: set[int] = set()
+    for item in value:
+        w = require_strict_int(item, f"{field_name} item", min_val=0, max_val=6)
+        if w in seen:
+            raise validation_error(f"{field_name} must contain distinct integers")
+        seen.add(w)
+    return tuple(sorted(seen))
+
+
+def validate_idempotency_key(headers: Any) -> str:
+    """Validate required Idempotency-Key header (1..200 chars, single header)."""
+    if hasattr(headers, "getlist"):
+        values = headers.getlist("idempotency-key")
+    else:
+        raw = headers.get("idempotency-key")
+        values = [] if raw is None else [raw]
+
+    if len(values) != 1:
+        raise validation_error("Idempotency-Key header is required")
+    key = values[0]
+    if not isinstance(key, str) or not (1 <= len(key) <= 200):
+        raise validation_error("Idempotency-Key must be 1 to 200 characters")
+    return key
+
+
+def parse_bearer_token(headers: Mapping[str, str]) -> str:
+    """Extract Bearer token from Authorization header or raise 401 unauthenticated."""
+    if hasattr(headers, "getlist"):
+        values = headers.getlist("authorization")
+        if len(values) != 1:
+            raise ApiError(401, "unauthenticated", "missing or invalid Authorization header")
+        auth = values[0]
+    else:
+        auth = headers.get("authorization")
+        if auth is None:
+            raise ApiError(401, "unauthenticated", "missing Authorization header")
+
+    if not auth.startswith("Bearer "):
+        raise ApiError(401, "unauthenticated", "Authorization header must use Bearer scheme")
+    token = auth[7:]
+    if not token:
+        raise ApiError(401, "unauthenticated", "empty bearer token")
+    return token
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedReset:
+    teams: list[tuple[str, str]]  # (team_id, token)
+    deployments: list[tuple[str, str, int, tuple[int, ...]]]  # (dep_id, team_id, crit, windows)
+    feed_token: str
+    scanner_token: str
+    ops_token: str
+
+
+def validate_reset_body(data: dict[str, Any]) -> ValidatedReset:
+    require_exact_keys(
+        data,
+        {"teams", "deployments", "feed_token", "scanner_token", "ops_token"},
+    )
+    feed_token = require_non_empty_token(data["feed_token"], "feed_token")
+    scanner_token = require_non_empty_token(data["scanner_token"], "scanner_token")
+    ops_token = require_non_empty_token(data["ops_token"], "ops_token")
+
+    used_tokens: set[str] = set()
+    for name, tok in (
+        ("feed_token", feed_token),
+        ("scanner_token", scanner_token),
+        ("ops_token", ops_token),
+    ):
+        if tok in used_tokens:
+            raise validation_error(f"duplicate token in reset: {name}")
+        used_tokens.add(tok)
+
+    raw_teams = data["teams"]
+    if not isinstance(raw_teams, list):
+        raise validation_error("teams must be a list")
+
+    team_ids: set[str] = set()
+    teams: list[tuple[str, str]] = []
+    for idx, item in enumerate(raw_teams):
+        if not isinstance(item, dict):
+            raise validation_error(f"teams[{idx}] must be an object")
+        require_exact_keys(item, {"team_id", "token"}, context=f"teams[{idx}]")
+        team_id = require_valid_id(item["team_id"], f"teams[{idx}].team_id")
+        token = require_non_empty_token(item["token"], f"teams[{idx}].token")
+        if team_id in team_ids:
+            raise validation_error(f"duplicate team_id: {team_id}")
+        if token in used_tokens:
+            raise validation_error(f"duplicate token for team {team_id}")
+        team_ids.add(team_id)
+        used_tokens.add(token)
+        teams.append((team_id, token))
+
+    raw_deps = data["deployments"]
+    if not isinstance(raw_deps, list):
+        raise validation_error("deployments must be a list")
+
+    dep_ids: set[str] = set()
+    deployments: list[tuple[str, str, int, tuple[int, ...]]] = []
+    for idx, item in enumerate(raw_deps):
+        if not isinstance(item, dict):
+            raise validation_error(f"deployments[{idx}] must be an object")
+        require_exact_keys(
+            item,
+            {"deployment_id", "team_id", "criticality", "windows"},
+            context=f"deployments[{idx}]",
+        )
+        dep_id = require_valid_id(item["deployment_id"], f"deployments[{idx}].deployment_id")
+        team_id = require_valid_id(item["team_id"], f"deployments[{idx}].team_id")
+        if dep_id in dep_ids:
+            raise validation_error(f"duplicate deployment_id: {dep_id}")
+        if team_id not in team_ids:
+            raise validation_error(f"deployment {dep_id} references unknown team_id {team_id}")
+        criticality = require_strict_int(
+            item["criticality"], f"deployments[{idx}].criticality", min_val=1, max_val=5
+        )
+        windows = require_windows(item["windows"], f"deployments[{idx}].windows")
+        dep_ids.add(dep_id)
+        deployments.append((dep_id, team_id, criticality, windows))
+
+    return ValidatedReset(
+        teams=teams,
+        deployments=deployments,
+        feed_token=feed_token,
+        scanner_token=scanner_token,
+        ops_token=ops_token,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedTokenRotation:
+    role: Optional[str]
+    team_id: Optional[str]
+    token: str
+    day: int
+
+
+def validate_token_body(data: dict[str, Any]) -> ValidatedTokenRotation:
+    require_exact_keys(data, {"token", "day"}, optional={"role", "team_id"})
+    has_role = "role" in data
+    has_team = "team_id" in data
+    if has_role == has_team:
+        raise validation_error("body must specify exactly one of role or team_id")
+
+    token = require_non_empty_token(data["token"], "token")
+    day = require_strict_int(data["day"], "day", min_val=0)
+
+    if has_role:
+        role = data["role"]
+        if role not in ("feed", "scanner"):
+            raise validation_error("role must be 'feed' or 'scanner'")
+        return ValidatedTokenRotation(role=role, team_id=None, token=token, day=day)
+
+    team_id = require_valid_id(data["team_id"], "team_id")
+    return ValidatedTokenRotation(role=None, team_id=team_id, token=token, day=day)
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedRelease:
+    package: str
+    version: str
+    day: int
+
+
+def validate_release_body(data: dict[str, Any]) -> ValidatedRelease:
+    require_exact_keys(data, {"package", "version", "day"})
+    return ValidatedRelease(
+        package=require_valid_package(data["package"], "package"),
+        version=require_valid_version(data["version"], "version"),
+        day=require_strict_int(data["day"], "day", min_val=0),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedAdvisory:
+    advisory_id: str
+    package: str
+    ranges: tuple[VersionRange, ...]
+    severity: int
+    likelihood: int
+    day: int
+
+
+def validate_advisory_body(data: dict[str, Any]) -> ValidatedAdvisory:
+    require_exact_keys(
+        data,
+        {"advisory_id", "package", "ranges", "severity", "likelihood", "day"},
+    )
+    advisory_id = require_valid_id(data["advisory_id"], "advisory_id")
+    package = require_valid_package(data["package"], "package")
+    severity = require_strict_int(data["severity"], "severity", min_val=0, max_val=100)
+    likelihood = require_strict_int(data["likelihood"], "likelihood", min_val=0, max_val=1000)
+    day = require_strict_int(data["day"], "day", min_val=0)
+
+    raw_ranges = data["ranges"]
+    if not isinstance(raw_ranges, list) or not (1 <= len(raw_ranges) <= 10):
+        raise validation_error("ranges must be a list of 1 to 10 range objects")
+
+    parsed_ranges: list[VersionRange] = []
+    for idx, item in enumerate(raw_ranges):
+        if not isinstance(item, dict):
+            raise validation_error(f"ranges[{idx}] must be an object")
+        require_exact_keys(item, {"introduced", "fixed"}, context=f"ranges[{idx}]")
+        raw_intro = item["introduced"]
+        raw_fixed = item["fixed"]
+
+        intro_t = None
+        if raw_intro is not None:
+            intro_str = require_valid_version(raw_intro, f"ranges[{idx}].introduced")
+            intro_t = parse_version(intro_str)
+
+        fixed_t = None
+        if raw_fixed is not None:
+            fixed_str = require_valid_version(raw_fixed, f"ranges[{idx}].fixed")
+            fixed_t = parse_version(fixed_str)
+
+        if intro_t is not None and fixed_t is not None and intro_t >= fixed_t:
+            raise validation_error(f"ranges[{idx}].introduced must be older than fixed")
+
+        parsed_ranges.append(VersionRange(introduced=intro_t, fixed=fixed_t))
+
+    return ValidatedAdvisory(
+        advisory_id=advisory_id,
+        package=package,
+        ranges=tuple(parsed_ranges),
+        severity=severity,
+        likelihood=likelihood,
+        day=day,
+    )
+
+
+def validate_exploited_body(data: dict[str, Any]) -> int:
+    require_exact_keys(data, {"day"})
+    return require_strict_int(data["day"], "day", min_val=0)
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedScan:
+    day: int
+    packages: dict[str, str]
+
+
+def validate_scan_body(data: dict[str, Any]) -> ValidatedScan:
+    require_exact_keys(data, {"day", "packages"})
+    day = require_strict_int(data["day"], "day", min_val=0)
+    raw_pkgs = data["packages"]
+    if not isinstance(raw_pkgs, list):
+        raise validation_error("packages must be a list")
+
+    packages: dict[str, str] = {}
+    for idx, item in enumerate(raw_pkgs):
+        if not isinstance(item, dict):
+            raise validation_error(f"packages[{idx}] must be an object")
+        require_exact_keys(item, {"package", "version"}, context=f"packages[{idx}]")
+        pkg = require_valid_package(item["package"], f"packages[{idx}].package")
+        ver = require_valid_version(item["version"], f"packages[{idx}].version")
+        if pkg in packages:
+            raise validation_error(f"duplicate package in scan: {pkg}")
+        packages[pkg] = ver
+
+    return ValidatedScan(day=day, packages=packages)
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedDeploymentChange:
+    day: int
+    criticality: Optional[int]
+    windows: Optional[tuple[int, ...]]
+
+
+def validate_deployment_change_body(data: dict[str, Any]) -> ValidatedDeploymentChange:
+    require_exact_keys(data, {"day"}, optional={"criticality", "windows"})
+    if "criticality" not in data and "windows" not in data:
+        raise validation_error("change must include at least one of criticality or windows")
+
+    day = require_strict_int(data["day"], "day", min_val=0)
+    criticality = (
+        require_strict_int(data["criticality"], "criticality", min_val=1, max_val=5)
+        if "criticality" in data
+        else None
+    )
+    windows = require_windows(data["windows"], "windows") if "windows" in data else None
+    return ValidatedDeploymentChange(day=day, criticality=criticality, windows=windows)
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedPlanRequest:
+    day: int
+    slots: int
+
+
+def validate_plan_body(data: dict[str, Any]) -> ValidatedPlanRequest:
+    require_exact_keys(data, {"day", "slots"})
+    return ValidatedPlanRequest(
+        day=require_strict_int(data["day"], "day", min_val=0),
+        slots=require_strict_int(data["slots"], "slots", min_val=0, max_val=1000),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedExposuresQuery:
+    deployment_id: Optional[str]
+    limit: int
+    after: Optional[tuple[str, str]]
+
+
+def validate_exposures_query(query_params: Any) -> ValidatedExposuresQuery:
+    """Validate query parameters for GET /exposures."""
+    keys = set(query_params.keys())
+    unknown = keys - {"deployment_id", "limit", "after"}
+    if unknown:
+        raise validation_error(f"unknown query parameter(s): {', '.join(sorted(unknown))}")
+
+    for k in keys:
+        if len(query_params.getlist(k)) > 1:
+            raise validation_error(f"duplicate query parameter: {k}")
+
+    limit = 100
+    if "limit" in keys:
+        raw_limit = query_params.get("limit")
+        if raw_limit is None or INT_STR_RE.fullmatch(raw_limit) is None:
+            raise validation_error("limit must be an integer between 1 and 500")
+        limit = int(raw_limit)
+        if not (1 <= limit <= 500):
+            raise validation_error("limit must be between 1 and 500")
+
+    after: Optional[tuple[str, str]] = None
+    if "after" in keys:
+        raw_after = query_params.get("after")
+        if raw_after is None:
+            raise validation_error("after must be <deployment_id>/<advisory_id>")
+        parts = raw_after.split("/")
+        if len(parts) != 2 or not is_valid_id(parts[0]) or not is_valid_id(parts[1]):
+            raise validation_error("after must be two valid ids joined by '/'")
+        after = (parts[0], parts[1])
+
+    deployment_id = query_params.get("deployment_id") if "deployment_id" in keys else None
+    return ValidatedExposuresQuery(deployment_id=deployment_id, limit=limit, after=after)

@@ -765,3 +765,120 @@ def test_engine_latency_synthetic_fleet() -> None:
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     assert_stage3_plan_valid(ctx, plan)
     assert elapsed_ms < 200.0, f"plan took {elapsed_ms:.1f}ms"
+
+
+def test_shared_bundle_prioritized_over_lower_value_single_upgrades() -> None:
+    """Multi-deployment 3-slot shared bundle beats lower-value single plain upgrades."""
+    deps = []
+    exps = []
+    for i in range(10):
+        did = f"w{i:02d}"
+        deps.append(
+            PlanDeployment(
+                did, "t1", 4, frozenset({0, 3}),
+                {("wren", "libz"): "1.0.0", ("wren", "api"): "1.0.0", ("wren", "worker"): "1.0.0"},
+            )
+        )
+        exps.append(PlanExposure(did, "A-W", "wren", "libz", "1.0.0", 0, 7, via=("api", "worker")))
+    for i in range(5):
+        did = f"p{i:02d}"
+        deps.append(
+            PlanDeployment(did, "t1", 3, frozenset({0, 1, 2, 3, 4, 5, 6}), {("plain", "svc"): "1.0.0"})
+        )
+        exps.append(PlanExposure(did, "A-P", "plain", "svc", "1.0.0", 0, 90, via=("svc",)))
+
+    ctx = _make_context(
+        day=0,
+        slots=5,
+        deployments=deps,
+        advisories=[
+            PlanAdvisory("A-W", "wren", "libz", (_vrange("wren", None, "1.1.0"),), 95, 900, 0, None),
+            PlanAdvisory("A-P", "plain", "svc", (_vrange("plain", None, "2.0.0"),), 50, 100, 0, None),
+        ],
+        exposures=exps,
+        releases={
+            ("wren", "libz"): ["1.0.0", "1.1.0", "2.0.0"],
+            ("wren", "api"): ["1.0.0", "2.0.0"],
+            ("wren", "worker"): ["1.0.0", "2.0.0"],
+            ("plain", "svc"): ["1.0.0", "2.0.0"],
+        },
+        release_requires={
+            ("wren", "api", "1.0.0"): [_req("wren", "libz", None, "1.1.0")],
+            ("wren", "api", "2.0.0"): [_req("wren", "libz", "1.1.0", None)],
+            ("wren", "worker", "1.0.0"): [_req("wren", "libz", None, "1.1.0")],
+            ("wren", "worker", "2.0.0"): [_req("wren", "libz", "1.1.0", "2.0.0")],
+        },
+    )
+    plan = build_plan(ctx)
+    assert_stage3_plan_valid(ctx, plan)
+    assert compute_slot_cost(plan, ctx.version_keys) == 5
+    wren_closed = {u.deployment_id for u in plan if u.ecosystem == "wren" and u.package == "libz"}
+    plain_closed = {u.deployment_id for u in plan if u.ecosystem == "plain"}
+    assert len(wren_closed) == 10
+    assert len(plain_closed) == 2
+
+
+def test_shared_slot_consensus_version_alignment() -> None:
+    """Compatible deployments unify onto a shared clean version rather than fragmenting slots."""
+    deps = [
+        PlanDeployment("d1", "t1", 5, frozenset({0}), {("wren", "libz"): "1.0.0", ("wren", "api"): "1.0.0"}),
+        PlanDeployment("d2", "t1", 4, frozenset({0}), {("wren", "libz"): "1.0.0"}),
+        PlanDeployment("d3", "t1", 3, frozenset({0}), {("plain", "svc"): "1.0.0"}),
+    ]
+    exps = [
+        PlanExposure("d1", "A-W", "wren", "libz", "1.0.0", 0, 7),
+        PlanExposure("d2", "A-W", "wren", "libz", "1.0.0", 0, 7),
+        PlanExposure("d3", "A-P", "plain", "svc", "1.0.0", 0, 30),
+    ]
+    ctx = _make_context(
+        day=0,
+        slots=2,
+        deployments=deps,
+        advisories=[
+            PlanAdvisory("A-W", "wren", "libz", (_vrange("wren", None, "1.1.0"),), 90, 500, 0, None),
+            PlanAdvisory("A-P", "plain", "svc", (_vrange("plain", None, "2.0.0"),), 70, 200, 0, None),
+        ],
+        exposures=exps,
+        releases={
+            ("wren", "libz"): ["1.0.0", "1.1.0", "2.0.0"],
+            ("wren", "api"): ["1.0.0"],
+            ("plain", "svc"): ["1.0.0", "2.0.0"],
+        },
+        release_requires={
+            ("wren", "api", "1.0.0"): [_req("wren", "libz", None, "2.0.0")],
+        },
+    )
+    plan = build_plan(ctx)
+    assert_stage3_plan_valid(ctx, plan)
+    assert compute_slot_cost(plan, ctx.version_keys) == 2
+    assert {(u.deployment_id, u.package, u.version) for u in plan} == {
+        ("d1", "libz", "1.1.0"),
+        ("d2", "libz", "1.1.0"),
+        ("d3", "svc", "2.0.0"),
+    }
+
+
+def test_proactive_hygiene_strictly_respects_rule3() -> None:
+    """Spare-slot proactive upgrades must never violate Stage-3 Rule 3."""
+    dep = PlanDeployment(
+        "d1", "t1", 5, frozenset({0}),
+        {("wren", "libz"): "1.0.0", ("wren", "api"): "1.0.0", ("plain", "ok"): "1.0.0"},
+    )
+    ctx = _make_context(
+        day=0,
+        slots=3,
+        deployments=[dep],
+        advisories=[],
+        exposures=[],
+        releases={
+            ("wren", "libz"): ["1.0.0", "2.0.0"],
+            ("wren", "api"): ["1.0.0"],
+            ("plain", "ok"): ["1.0.0", "2.0.0"],
+        },
+        release_requires={
+            ("wren", "api", "1.0.0"): [_req("wren", "libz", None, "2.0.0")],
+        },
+    )
+    plan = build_plan(ctx)
+    assert_stage3_plan_valid(ctx, plan)
+    assert [(u.package, u.version) for u in plan] == [("ok", "2.0.0")]

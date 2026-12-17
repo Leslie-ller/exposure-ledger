@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Exposure — Operations Dashboard</title>
+  <link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <h1 class="brand-title">Exposure</h1>
+          <p class="brand-subtitle">Operations Fleet &amp; Vulnerability Console</p>
+        </div>
+      </div>
+
+      <form id="auth-form" class="auth-bar" autocomplete="off">
+        <label class="sr-only" for="token-input">Operations token</label>
+        <input
+          id="token-input"
+          class="input-token"
+          type="text"
+          data-testid="dashboard-token"
+          placeholder="Operations bearer token"
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <button type="submit" class="btn btn-primary" data-testid="dashboard-open">Open</button>
+        <button type="button" class="btn btn-secondary" data-testid="dashboard-refresh">Refresh</button>
+      </form>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <div
+      class="alert alert-error is-hidden"
+      data-testid="dashboard-error"
+      role="alert"
+      hidden
+    ></div>
+
+    <section id="welcome-panel" class="welcome-panel">
+      <div class="welcome-icon" aria-hidden="true">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          <path d="M9 12l2 2 4-4"></path>
+        </svg>
+      </div>
+      <h2>Authenticate with an Operations Token</h2>
+      <p>
+        Enter the active operations token above and choose <strong>Open</strong> to view fleet
+        risk metrics and open package exposures across <code>plain</code>, <code>wren</code>,
+        <code>heron</code>, and <code>crane</code>.
+      </p>
+    </section>
+
+    <section id="fleet-section" class="fleet-section is-hidden" hidden>
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Fleet Summary</h2>
+          <p id="status-meta" class="section-meta">Live snapshot from operations API</p>
+        </div>
+        <div class="filter-group">
+          <label class="filter-label" for="ecosystem-select">Ecosystem</label>
+          <select id="ecosystem-select" class="select-ecosystem" data-testid="exposures-ecosystem">
+            <option value="">All ecosystems</option>
+            <option value="plain">plain</option>
+            <option value="wren">wren</option>
+            <option value="heron">heron</option>
+            <option value="crane">crane</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <article class="kpi-card">
+          <span class="kpi-label">Current Day</span>
+          <span class="kpi-value" data-testid="summary-day">0</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Open Exposures</span>
+          <span class="kpi-value" data-testid="summary-open-exposures">0</span>
+        </article>
+        <article id="card-overdue" class="kpi-card">
+          <span class="kpi-label">Overdue</span>
+          <span class="kpi-value" data-testid="summary-overdue">0</span>
+        </article>
+        <article id="card-exploited" class="kpi-card">
+          <span class="kpi-label">Exploited Open</span>
+          <span class="kpi-value" data-testid="summary-exploited-open">0</span>
+        </article>
+        <article class="kpi-card kpi-card-accent">
+          <span class="kpi-label">Daily Risk</span>
+          <span class="kpi-value" data-testid="summary-risk">0</span>
+        </article>
+      </div>
+
+      <div class="table-panel">
+        <div class="table-panel-header">
+          <h2 class="table-title">Open Exposures</h2>
+          <span id="exposures-caption" class="table-caption">Showing up to 50 exposures</span>
+        </div>
+
+        <div class="table-scroll">
+          <table class="exposures-table">
+            <thead>
+              <tr>
+                <th scope="col">Deployment / Advisory</th>
+                <th scope="col">Package</th>
+                <th scope="col">Version</th>
+                <th scope="col" class="num-col">Fix-By Day</th>
+                <th scope="col">State</th>
+              </tr>
+            </thead>
+            <tbody data-testid="exposures"></tbody>
+          </table>
+        </div>
+
+        <div id="empty-state" class="empty-state is-hidden" hidden>
+          No open exposures match the selected ecosystem filter.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/dashboard.js" defer></script>
+</body>
+</html>

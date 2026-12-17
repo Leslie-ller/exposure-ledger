@@ -18,6 +18,7 @@ from typing import Optional
 
 from app.models import PackageKey, VersionKey, fix_by_offset
 from app.planner.bundles import ReleaseCatalog, is_version_affected, resolve_vk
+from app.planner.stage4_signals import ExecutionPriors
 from app.planner_contract import PlanAdvisory, PlanDeployment, PlanExposure, PlanningContext
 
 DEFAULT_HORIZON = 15
@@ -203,62 +204,110 @@ def build_bundle_curve(
     allowed: list[int],
     eff_h: int,
     adv_w: dict[str, tuple[float, float, float, float, int, int]],
-) -> tuple[float, list[tuple[int, float]]]:
-    """Compute `(day0_ub, [(t, sv_t), ...])` savings curve for executing `bundle` on `dep`.
+    priors: Optional[ExecutionPriors] = None,
+) -> tuple[float, list[tuple[int, float]], float]:
+    """Compute `(day0_ub, [(t, sv_t), ...], p_any_open)` savings curve for executing `bundle` on `dep`.
 
-    Credits every open exposure closed by any package in `bundle`, and subtracts expected
+    Credits every open exposure closed by any package in `bundle` weighted by its exact
+    per-advisory pending-late-scan probability `p_still_open`, and subtracts expected
     risk of any new advisory opened by moving a package in `bundle` to a non-clean release.
+    `p_any_open` is `max(p_still_open)` over contributing closed exposures (or `1.0`).
     """
     if not allowed:
-        return 0.0, []
+        return 0.0, [], 1.0
 
     eval_h, pref_base, pref_haz, ub_b, ub_h, b_end, h_end, _, _ = HORIZON_TABLES[eff_h]
     day = ctx.day
     day_m1 = day - 1
     advisories = ctx.advisories
     crit = float(dep.criticality)
+    dep_id = dep.deployment_id
+    team_id = dep.team_id
+    check_late = priors is not None and priors.has_unconfirmed_dep(dep_id)
 
     ub_fp = 0
     slope_b = 0.0
     slope_h = 0.0
     cliffs: list[tuple[int, float, float, float]] = []
     accepted_terms: list[tuple[int, int, float, float]] = []
+    p_any = 0.0
+    has_contrib = False
 
     for pk, tgt_ver in bundle.items():
         open_exps = dep_exps_by_pkg.get(pk)
+        pkg_has_unconf = check_late and priors.has_unconfirmed_pkg(dep_id, pk)  # type: ignore[union-attr]
         if catalog.is_clean(pk, tgt_ver):
             # Clean release closes EVERY open exposure on `pk` and opens ZERO new advisories!
             if open_exps:
                 for exp in open_exps:
-                    wb, wh, wb_s, wh_s, v0_ov_i, v0_far_i = adv_w[exp.advisory_id]
+                    aid = exp.advisory_id
+                    wb, wh, wb_s, wh_s, v0_ov_i, v0_far_i = adv_w[aid]
                     kov = exp.fix_by - day_m1
                     acc_until = exp.accepted_until
                     if acc_until is not None and acc_until >= day:
                         a_end = acc_until - day + 1
                         if a_end < eval_h:
-                            accepted_terms.append((a_end, kov, wb, wh))
+                            if pkg_has_unconf:
+                                p_open = priors.get_adv_still_open(dep_id, team_id, pk, advisories[aid])  # type: ignore[union-attr]
+                            else:
+                                p_open = 1.0
+                            if check_late:
+                                has_contrib = True
+                                if p_open > p_any:
+                                    p_any = p_open
+                            accepted_terms.append((a_end, kov, p_open * wb, p_open * wh))
                         continue
-                    if kov <= 0:
-                        ub_fp += v0_ov_i
-                        slope_b += 5.0 * wb
-                        slope_h += 5.0 * wh
-                    elif kov >= eval_h:
-                        ub_fp += v0_far_i
-                        slope_b += wb
-                        slope_h += wh
+                    if pkg_has_unconf:
+                        p_open = priors.get_adv_still_open(dep_id, team_id, pk, advisories[aid])  # type: ignore[union-attr]
                     else:
-                        ub_fp += int(wb_s * ub_b[kov] + wh_s * ub_h[kov] + 0.5)
-                        slope_b += wb
-                        slope_h += wh
-                        if kov < eff_h:
-                            wb4 = 4.0 * wb
-                            wh4 = 4.0 * wh
-                            cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
+                        p_open = 1.0
+                    if check_late:
+                        has_contrib = True
+                        if p_open > p_any:
+                            p_any = p_open
+                    if p_open >= 0.999999:
+                        if kov <= 0:
+                            ub_fp += v0_ov_i
+                            slope_b += 5.0 * wb
+                            slope_h += 5.0 * wh
+                        elif kov >= eval_h:
+                            ub_fp += v0_far_i
+                            slope_b += wb
+                            slope_h += wh
+                        else:
+                            ub_fp += int(wb_s * ub_b[kov] + wh_s * ub_h[kov] + 0.5)
+                            slope_b += wb
+                            slope_h += wh
+                            if kov < eff_h:
+                                wb4 = 4.0 * wb
+                                wh4 = 4.0 * wh
+                                cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
+                    else:
+                        wb_p = p_open * wb
+                        wh_p = p_open * wh
+                        if kov <= 0:
+                            ub_fp += int(p_open * v0_ov_i + 0.5)
+                            slope_b += 5.0 * wb_p
+                            slope_h += 5.0 * wh_p
+                        elif kov >= eval_h:
+                            ub_fp += int(p_open * v0_far_i + 0.5)
+                            slope_b += wb_p
+                            slope_h += wh_p
+                        else:
+                            ub_fp += int(p_open * (wb_s * ub_b[kov] + wh_s * ub_h[kov]) + 0.5)
+                            slope_b += wb_p
+                            slope_h += wh_p
+                            if kov < eff_h:
+                                wb4 = 4.0 * wb_p
+                                wh4 = 4.0 * wh_p
+                                cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
             continue
 
         eco = pk[0]
         tgt_vk = resolve_vk(ctx, eco, tgt_ver)
         open_aids: set[str] = set()
+        pkg_p_max = 0.0
+        pkg_has_contrib = False
 
         if open_exps:
             for exp in open_exps:
@@ -272,28 +321,71 @@ def build_bundle_curve(
                     if acc_until is not None and acc_until >= day:
                         a_end = acc_until - day + 1
                         if a_end < eval_h:
-                            accepted_terms.append((a_end, kov, wb, wh))
+                            if pkg_has_unconf:
+                                p_open = priors.get_adv_still_open(dep_id, team_id, pk, adv)  # type: ignore[union-attr]
+                            else:
+                                p_open = 1.0
+                            if check_late:
+                                has_contrib = True
+                                if p_open > p_any:
+                                    p_any = p_open
+                            pkg_has_contrib = True
+                            if p_open > pkg_p_max:
+                                pkg_p_max = p_open
+                            accepted_terms.append((a_end, kov, p_open * wb, p_open * wh))
                         continue
-                    if kov <= 0:
-                        ub_fp += v0_ov_i
-                        slope_b += 5.0 * wb
-                        slope_h += 5.0 * wh
-                    elif kov >= eval_h:
-                        ub_fp += v0_far_i
-                        slope_b += wb
-                        slope_h += wh
+                    if pkg_has_unconf:
+                        p_open = priors.get_adv_still_open(dep_id, team_id, pk, adv)  # type: ignore[union-attr]
                     else:
-                        ub_fp += int(wb_s * ub_b[kov] + wh_s * ub_h[kov] + 0.5)
-                        slope_b += wb
-                        slope_h += wh
-                        if kov < eff_h:
-                            wb4 = 4.0 * wb
-                            wh4 = 4.0 * wh
-                            cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
+                        p_open = 1.0
+                    if check_late:
+                        has_contrib = True
+                        if p_open > p_any:
+                            p_any = p_open
+                    pkg_has_contrib = True
+                    if p_open > pkg_p_max:
+                        pkg_p_max = p_open
+                    if p_open >= 0.999999:
+                        if kov <= 0:
+                            ub_fp += v0_ov_i
+                            slope_b += 5.0 * wb
+                            slope_h += 5.0 * wh
+                        elif kov >= eval_h:
+                            ub_fp += v0_far_i
+                            slope_b += wb
+                            slope_h += wh
+                        else:
+                            ub_fp += int(wb_s * ub_b[kov] + wh_s * ub_h[kov] + 0.5)
+                            slope_b += wb
+                            slope_h += wh
+                            if kov < eff_h:
+                                wb4 = 4.0 * wb
+                                wh4 = 4.0 * wh
+                                cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
+                    else:
+                        wb_p = p_open * wb
+                        wh_p = p_open * wh
+                        if kov <= 0:
+                            ub_fp += int(p_open * v0_ov_i + 0.5)
+                            slope_b += 5.0 * wb_p
+                            slope_h += 5.0 * wh_p
+                        elif kov >= eval_h:
+                            ub_fp += int(p_open * v0_far_i + 0.5)
+                            slope_b += wb_p
+                            slope_h += wh_p
+                        else:
+                            ub_fp += int(p_open * (wb_s * ub_b[kov] + wh_s * ub_h[kov]) + 0.5)
+                            slope_b += wb_p
+                            slope_h += wh_p
+                            if kov < eff_h:
+                                wb4 = 4.0 * wb_p
+                                wh4 = 4.0 * wh_p
+                                cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
 
         # Subtract newly introduced advisories on pk (non-clean target)
         pkg_advs = catalog.adv_by_pkg.get(pk)
         if pkg_advs:
+            p_new = pkg_p_max if (pkg_has_unconf and pkg_has_contrib) else 1.0
             for adv in pkg_advs:
                 aid = adv.advisory_id
                 if aid in open_aids:
@@ -301,18 +393,34 @@ def build_bundle_curve(
                 if is_version_affected(tgt_vk, [adv]):
                     wb, wh, wb_s, wh_s, _, v0_far_i = adv_w[aid]
                     kov = fix_by_offset(adv.severity) + 1
-                    if kov >= eval_h:
-                        ub_fp -= v0_far_i
-                        slope_b -= wb
-                        slope_h -= wh
+                    if p_new >= 0.999999:
+                        if kov >= eval_h:
+                            ub_fp -= v0_far_i
+                            slope_b -= wb
+                            slope_h -= wh
+                        else:
+                            ub_fp -= int(wb_s * ub_b[kov] + wh_s * ub_h[kov] + 0.5)
+                            slope_b -= wb
+                            slope_h -= wh
+                            if kov < eff_h:
+                                wb4 = -4.0 * wb
+                                wh4 = -4.0 * wh
+                                cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
                     else:
-                        ub_fp -= int(wb_s * ub_b[kov] + wh_s * ub_h[kov] + 0.5)
-                        slope_b -= wb
-                        slope_h -= wh
-                        if kov < eff_h:
-                            wb4 = -4.0 * wb
-                            wh4 = -4.0 * wh
-                            cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
+                        wb_p = p_new * wb
+                        wh_p = p_new * wh
+                        if kov >= eval_h:
+                            ub_fp -= int(p_new * v0_far_i + 0.5)
+                            slope_b -= wb_p
+                            slope_h -= wh_p
+                        else:
+                            ub_fp -= int(p_new * (wb_s * ub_b[kov] + wh_s * ub_h[kov]) + 0.5)
+                            slope_b -= wb_p
+                            slope_h -= wh_p
+                            if kov < eff_h:
+                                wb4 = -4.0 * wb_p
+                                wh4 = -4.0 * wh_p
+                                cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
 
     ub_unacc = (dep.criticality * ub_fp) * INV_FP_SCALE
     ub = ub_unacc
@@ -349,7 +457,7 @@ def build_bundle_curve(
                         )
             al_append((t, s_val))
 
-    return ub, al_sv
+    return ub, al_sv, (p_any if (check_late and has_contrib) else 1.0)
 
 
 def solve_bundle_fl(
@@ -357,7 +465,7 @@ def solve_bundle_fl(
     day_members: dict[int, list[tuple[int, float]]],
     pi: list[float],
     *,
-    slot_cost: int = 1,
+    slot_cost: float = 1.0,
     forced_in: int = -1,
     forced_out: int = -1,
     do_drop: bool = True,

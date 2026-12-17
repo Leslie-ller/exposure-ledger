@@ -38,6 +38,7 @@ from app.planner.bundles import (
     SolverStats,
     find_exact_closing_bundle,
 )
+from app.planner.stage4_signals import infer_execution_priors
 from app.planner_contract import (
     PlanAdvisory,
     PlanDeployment,
@@ -1125,3 +1126,145 @@ def test_stage4_late_scan_dedup_vs_scan_disproven_retry() -> None:
     plan_dis = build_plan(ctx_dis)
     assert_stage3_plan_valid(ctx_dis, plan_dis)
     assert [(u.deployment_id, u.package) for u in plan_dis] == [("d1", "p")]
+
+
+def test_stage4_late_scan_per_advisory_mixed_on_same_package() -> None:
+    """Wave 4 P2 regression: late-scan p_still_open applies per advisory, never across unrelated advisories.
+
+    1. Prior unconfirmed `a -> 2.0.0` closes `A_LOW (<2.0.0)` only, NOT `A_HIGH (<3.0.0)`.
+       `A_HIGH` keeps full probability 1.0 so `a -> 3.0.0` beats `q -> 2.0.0` (`severity=68`).
+    2. Positive same-advisory dedup: if prior unconfirmed `a -> 3.0.0` DID close both `A_LOW`
+       and `A_HIGH`, then `a` is discounted and a fresh equal-severity `q -> 2.0.0` wins.
+    """
+    dep = PlanDeployment(
+        "d1",
+        "t1",
+        2,
+        frozenset({0, 1, 2, 3, 4, 5, 6}),
+        {("plain", "a"): "1.0.0", ("plain", "q"): "1.0.0"},
+        last_scan_day=1,
+    )
+    a_low = PlanAdvisory("A_LOW", "plain", "a", (_vrange("plain", None, "2.0.0"),), 1, 0, 0, None)
+    a_high = PlanAdvisory("A_HIGH", "plain", "a", (_vrange("plain", None, "3.0.0"),), 90, 0, 0, None)
+    a_q = PlanAdvisory("A_Q", "plain", "q", (_vrange("plain", None, "2.0.0"),), 68, 0, 0, None)
+    exps = [
+        PlanExposure("d1", "A_LOW", "plain", "a", "1.0.0", 0, 180),
+        PlanExposure("d1", "A_HIGH", "plain", "a", "1.0.0", 0, 7),
+        PlanExposure("d1", "A_Q", "plain", "q", "1.0.0", 0, 90),
+    ]
+    rels = {("plain", "a"): ["1.0.0", "2.0.0", "3.0.0"], ("plain", "q"): ["1.0.0", "2.0.0"]}
+
+    # Case 1: Prior unconfirmed plan only reached 2.0.0 (closed A_LOW, left A_HIGH open).
+    ctx_mixed = _make_context(
+        day=3,
+        slots=1,
+        deployments=[dep],
+        advisories=[a_low, a_high, a_q],
+        exposures=exps,
+        releases=rels,
+        recent_plans=((2, (PlannedUpgrade("d1", "plain", "a", "2.0.0"),)),),
+    )
+    priors_mixed = infer_execution_priors(ctx_mixed)
+    assert priors_mixed.get_adv_still_open("d1", "t1", ("plain", "a"), a_low) < 0.85
+    assert priors_mixed.get_adv_still_open("d1", "t1", ("plain", "a"), a_high) == 1.0
+    assert priors_mixed.get_pkg_still_open("d1", "t1", ("plain", "a"), [a_low, a_high]) == 1.0
+
+    plan_mixed = build_plan(ctx_mixed)
+    assert_stage3_plan_valid(ctx_mixed, plan_mixed)
+    assert [(u.deployment_id, u.package, u.version) for u in plan_mixed] == [("d1", "a", "3.0.0")]
+
+    # Case 2: Positive same-advisory dedup — prior unconfirmed plan reached 3.0.0 (closes BOTH).
+    a_q_tie = PlanAdvisory("A_Q", "plain", "q", (_vrange("plain", None, "2.0.0"),), 90, 0, 0, None)
+    exps_tie = [
+        PlanExposure("d1", "A_LOW", "plain", "a", "1.0.0", 0, 180),
+        PlanExposure("d1", "A_HIGH", "plain", "a", "1.0.0", 0, 7),
+        PlanExposure("d1", "A_Q", "plain", "q", "1.0.0", 0, 7),
+    ]
+    ctx_same = _make_context(
+        day=3,
+        slots=1,
+        deployments=[dep],
+        advisories=[a_low, a_high, a_q_tie],
+        exposures=exps_tie,
+        releases=rels,
+        recent_plans=((2, (PlannedUpgrade("d1", "plain", "a", "3.0.0"),)),),
+    )
+    priors_same = infer_execution_priors(ctx_same)
+    assert priors_same.get_adv_still_open("d1", "t1", ("plain", "a"), a_low) < 0.85
+    assert priors_same.get_adv_still_open("d1", "t1", ("plain", "a"), a_high) < 0.85
+    assert priors_same.get_pkg_still_open("d1", "t1", ("plain", "a"), [a_low, a_high]) < 0.85
+
+    plan_same = build_plan(ctx_same)
+    assert_stage3_plan_valid(ctx_same, plan_same)
+    assert [(u.deployment_id, u.package, u.version) for u in plan_same] == [("d1", "q", "2.0.0")]
+
+    # Case 3: Range-amendment safety — prior plan a -> 2.0.0 no longer closes A_LOW once amended to <3.0.0.
+    a_low_amended = PlanAdvisory("A_LOW", "plain", "a", (_vrange("plain", None, "3.0.0"),), 90, 0, 0, None)
+    ctx_amend = _make_context(
+        day=3,
+        slots=1,
+        deployments=[dep],
+        advisories=[a_low_amended, a_q],
+        exposures=[
+            PlanExposure("d1", "A_LOW", "plain", "a", "1.0.0", 0, 7),
+            PlanExposure("d1", "A_Q", "plain", "q", "1.0.0", 0, 90),
+        ],
+        releases=rels,
+        recent_plans=((2, (PlannedUpgrade("d1", "plain", "a", "2.0.0"),)),),
+    )
+    priors_amend = infer_execution_priors(ctx_amend)
+    assert priors_amend.get_adv_still_open("d1", "t1", ("plain", "a"), a_low_amended) == 1.0
+    plan_amend = build_plan(ctx_amend)
+    assert_stage3_plan_valid(ctx_amend, plan_amend)
+    assert [(u.deployment_id, u.package, u.version) for u in plan_amend] == [("d1", "a", "3.0.0")]
+
+    # Case 4: Shared multi-member bundle — prior unconfirmed `wren/a -> 2.0.0` closes only A_LOW;
+    # fresh A_HIGH (<3.0.0) across two deployments keeps full weight 1.0 and beats plain q (sev=95).
+    w_d1 = PlanDeployment(
+        "wd1",
+        "t1",
+        2,
+        frozenset({0, 1, 2, 3, 4, 5, 6}),
+        {("wren", "a"): "1.0.0", ("plain", "q"): "1.0.0"},
+        last_scan_day=1,
+    )
+    w_d2 = PlanDeployment(
+        "wd2",
+        "t1",
+        2,
+        frozenset({0, 1, 2, 3, 4, 5, 6}),
+        {("wren", "a"): "1.0.0"},
+        last_scan_day=1,
+    )
+    w_low = PlanAdvisory("WL", "wren", "a", (_vrange("wren", None, "2.0.0"),), 1, 0, 0, None)
+    w_high = PlanAdvisory("WH", "wren", "a", (_vrange("wren", None, "3.0.0"),), 90, 0, 0, None)
+    p_q = PlanAdvisory("PQ", "plain", "q", (_vrange("plain", None, "2.0.0"),), 95, 0, 0, None)
+    ctx_shared = _make_context(
+        day=3,
+        slots=1,
+        deployments=[w_d1, w_d2],
+        advisories=[w_low, w_high, p_q],
+        exposures=[
+            PlanExposure("wd1", "WL", "wren", "a", "1.0.0", 0, 180),
+            PlanExposure("wd1", "WH", "wren", "a", "1.0.0", 0, 7),
+            PlanExposure("wd2", "WL", "wren", "a", "1.0.0", 0, 180),
+            PlanExposure("wd2", "WH", "wren", "a", "1.0.0", 0, 7),
+            PlanExposure("wd1", "PQ", "plain", "q", "1.0.0", 0, 7),
+        ],
+        releases={("wren", "a"): ["1.0.0", "2.0.0", "3.0.0"], ("plain", "q"): ["1.0.0", "2.0.0"]},
+        recent_plans=(
+            (
+                2,
+                (
+                    PlannedUpgrade("wd1", "wren", "a", "2.0.0"),
+                    PlannedUpgrade("wd2", "wren", "a", "2.0.0"),
+                ),
+            ),
+        ),
+    )
+    plan_shared = build_plan(ctx_shared)
+    assert_stage3_plan_valid(ctx_shared, plan_shared)
+    assert {(u.deployment_id, u.ecosystem, u.package, u.version) for u in plan_shared} == {
+        ("wd1", "wren", "a", "3.0.0"),
+        ("wd2", "wren", "a", "3.0.0"),
+    }

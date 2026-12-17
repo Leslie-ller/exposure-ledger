@@ -12,8 +12,10 @@ Stage-4 Algorithmic Additions (evidence-backed against world_4.py across all 4 p
 2. Bayesian 2-state team-outage HMM (`app.planner.stage4_signals`) with deadzone against
    isolated random failures and exact Bellman Day-0 willingness-to-pay discounting
    `p_exec * (S(0) - V_alt)` on contended days plus 0-cost shared-slot recovery probing.
-3. Per-(deployment, package) pending late-scan vs. failed-upgrade Bayesian posterior
-   (conditioned on team outage history, scan timestamps, and amended advisory ranges).
+3. Per-(deployment, package, advisory) pending late-scan vs. failed-upgrade Bayesian
+   posterior (conditioned on team outage history, scan timestamps, and amended advisory
+   ranges), applied per exposure inside `build_bundle_curve` with `p_any`-weighted future
+   slot costs so unrelated advisories on the same package or bundle are never discounted.
 4. Exact `rem_slots=0` zero-cost CSP pruning, reusable `(dep, eco)` graph extraction, and
    hash-free `VersionRange` bitmask caching for low worst-case single-request latency.
 """
@@ -611,10 +613,10 @@ def _build_plan_impl(
     empty_dict: dict[PackageKey, str] = {}
     component_cache: dict[Any, Optional[dict[PackageKey, str]]] = {}
 
-    # Action record: (dep_id, bundle_dict, cost, ub, al_sv, is_day0)
-    plain_actions: list[tuple[str, dict[PackageKey, str], int, float, list[tuple[int, float]], bool]] = []
-    # Shared actions: (dep_id, eco, bundle_dict, cost, ub, al_sv, is_day0)
-    shared_actions: list[tuple[str, str, dict[PackageKey, str], int, float, list[tuple[int, float]], bool]] = []
+    # Action record: (dep_id, bundle_dict, cost, ub, al_sv, is_day0, p_any)
+    plain_actions: list[tuple[str, dict[PackageKey, str], int, float, list[tuple[int, float]], bool, float]] = []
+    # Shared actions: (dep_id, eco, bundle_dict, cost, ub, al_sv, is_day0, p_any)
+    shared_actions: list[tuple[str, str, dict[PackageKey, str], int, float, list[tuple[int, float]], bool, float]] = []
     # For non-plain single clean upgrades, track all Rule-3-valid clean versions so compatible
     # deployments can converge onto a consensus shared-slot version instead of fragmenting.
     # pk -> list of (shared_action_idx, valid_clean_versions_tuple, ub)
@@ -767,13 +769,15 @@ def _build_plan_impl(
                         precomputed_graph=eco_g,
                     )
                 if partial_single_ver is not None and best_bundle is not None and len(best_bundle) > 1:
-                    ub_s, _ = build_bundle_curve(
+                    ub_s, _, _ = build_bundle_curve(
                         ctx=ctx, catalog=catalog, dep=dep, bundle={pk: partial_single_ver},
                         dep_exps_by_pkg=pmap_curve, allowed=[allowed[0]], eff_h=eff_h, adv_w=adv_w,
+                        priors=priors,
                     )
-                    ub_b, _ = build_bundle_curve(
+                    ub_b, _, _ = build_bundle_curve(
                         ctx=ctx, catalog=catalog, dep=dep, bundle=best_bundle,
                         dep_exps_by_pkg=pmap_curve, allowed=[allowed[0]], eff_h=eff_h, adv_w=adv_w,
+                        priors=priors,
                     )
                     if ub_s > 0.0 and (ub_b <= 0.0 or (eco == "plain" and ub_s > ub_b / len(best_bundle))):
                         best_bundle = {pk: partial_single_ver}
@@ -790,7 +794,7 @@ def _build_plan_impl(
                 continue
             seen_dep_bundles.add(bsig)
 
-            ub, al_sv = build_bundle_curve(
+            ub, al_sv, p_any = build_bundle_curve(
                 ctx=ctx,
                 catalog=catalog,
                 dep=dep,
@@ -799,16 +803,17 @@ def _build_plan_impl(
                 allowed=allowed,
                 eff_h=eff_h,
                 adv_w=adv_w,
+                priors=priors,
             )
             if ub <= 0.0:
                 continue
 
             cost = len(best_bundle)
             if eco == "plain":
-                plain_actions.append((dep_id, best_bundle, cost, ub, al_sv, is_day0))
+                plain_actions.append((dep_id, best_bundle, cost, ub, al_sv, is_day0, p_any))
             else:
                 sa_idx = len(shared_actions)
-                shared_actions.append((dep_id, eco, best_bundle, cost, ub, al_sv, is_day0))
+                shared_actions.append((dep_id, eco, best_bundle, cost, ub, al_sv, is_day0, p_any))
                 if cost == 1 and valid_clean_vers:
                     shared_single_clean_choices.setdefault(pk, []).append(
                         (sa_idx, tuple(valid_clean_vers), ub)
@@ -845,8 +850,8 @@ def _build_plan_impl(
             next_remaining = []
             for sa_idx, cvers, ub in remaining:
                 if best_v in cvers:
-                    dep_id, e_eco, _bdict, cost, a_ub, al_sv, is_d0 = shared_actions[sa_idx]
-                    shared_actions[sa_idx] = (dep_id, e_eco, {pk: best_v}, cost, a_ub, al_sv, is_d0)
+                    dep_id, e_eco, _bdict, cost, a_ub, al_sv, is_d0, p_any = shared_actions[sa_idx]
+                    shared_actions[sa_idx] = (dep_id, e_eco, {pk: best_v}, cost, a_ub, al_sv, is_d0, p_any)
                 else:
                     next_remaining.append((sa_idx, cvers, ub))
             if len(next_remaining) == len(remaining):
@@ -858,7 +863,7 @@ def _build_plan_impl(
     day0_shared = [a for a in shared_actions if a[6]]
     day0_plain_slots = sum(a[2] for a in day0_plain)
     day0_shared_slot_set: set[tuple[str, str, VersionKey]] = set()
-    for _, _, bdict, _, _, _, _ in day0_shared:
+    for _, _, bdict, _, _, _, _, _ in day0_shared:
         for (b_eco, b_pkg), b_ver in bdict.items():
             day0_shared_slot_set.add((b_eco, b_pkg, resolve_vk(ctx, b_eco, b_ver)))
 
@@ -866,9 +871,9 @@ def _build_plan_impl(
     if day0_plain_slots + len(day0_shared_slot_set) <= slots:
         # Take all Day-0 actions cleanly (highest value first in case two actions on the same dep interact!)
         all_d0: list[tuple[float, str, dict[PackageKey, str]]] = []
-        for dep_id, bdict, _, ub, _, _ in day0_plain:
+        for dep_id, bdict, _, ub, _, _, _ in day0_plain:
             all_d0.append((-ub, dep_id, bdict))
-        for dep_id, _, bdict, _, ub, _, _ in day0_shared:
+        for dep_id, _, bdict, _, ub, _, _, _ in day0_shared:
             all_d0.append((-ub, dep_id, bdict))
         all_d0.sort(key=lambda x: (x[0], x[1]))
 
@@ -952,29 +957,30 @@ def _build_plan_impl(
     # for O(1) top-2 dual updates while preserving their `bkey` in `d0_shared_pool`!
     grouped_shared: dict[
         frozenset[tuple[str, str, VersionKey]],
-        list[tuple[str, dict[PackageKey, str], list[tuple[int, float]], bool]],
+        list[tuple[str, dict[PackageKey, str], list[tuple[int, float]], bool, float]],
     ] = {}
-    for dep_id, _eco, bdict, _cost, _ub, al_sv, is_d0 in shared_actions:
+    for dep_id, _eco, bdict, _cost, _ub, al_sv, is_d0, p_any in shared_actions:
         bkey = frozenset((pk[0], pk[1], resolve_vk(ctx, pk[0], ver)) for pk, ver in bdict.items())
-        grouped_shared.setdefault(bkey, []).append((dep_id, bdict, al_sv, is_d0))
+        grouped_shared.setdefault(bkey, []).append((dep_id, bdict, al_sv, is_d0, p_any))
 
     # Cap combined individual-action backlog (plain + 1-member shared) while keeping ALL Day-0 items
-    indiv_raw: list[tuple[float, bool, str, dict[PackageKey, str], int, list[tuple[int, float]], Optional[frozenset[tuple[str, str, VersionKey]]]]] = []
-    for dep_id, bdict, cost, ub, al_sv, is_d0 in plain_actions:
-        indiv_raw.append((-(ub / cost), is_d0, dep_id, bdict, cost, al_sv, None))
+    indiv_raw: list[tuple[float, bool, str, dict[PackageKey, str], int, list[tuple[int, float]], Optional[frozenset[tuple[str, str, VersionKey]]], float]] = []
+    for dep_id, bdict, cost, ub, al_sv, is_d0, p_any in plain_actions:
+        indiv_raw.append((-(ub / cost), is_d0, dep_id, bdict, cost, al_sv, None, p_any))
 
     bundle_keys: list[frozenset[tuple[str, str, VersionKey]]] = []
     bundle_costs: list[int] = []
+    bundle_p_any: list[float] = []
     bundle_day0_members: list[list[tuple[str, dict[PackageKey, str]]]] = []
     bundle_day0_probs: list[dict[int, float]] = []
     bundles_data: list[tuple[list[list[tuple[int, float]]], dict[int, list[tuple[int, float]]]]] = []
 
     for bkey, members in grouped_shared.items():
         if len(members) == 1:
-            dep_id, bdict, al_sv, is_d0 = members[0]
+            dep_id, bdict, al_sv, is_d0, p_any = members[0]
             k_b = len(bkey)
             ub_val = al_sv[0][1] if al_sv else 0.0
-            indiv_raw.append((-(ub_val / k_b), is_d0, dep_id, bdict, k_b, al_sv, bkey))
+            indiv_raw.append((-(ub_val / k_b), is_d0, dep_id, bdict, k_b, al_sv, bkey, p_any))
             continue
 
         bi = len(bundle_keys)
@@ -984,17 +990,15 @@ def _build_plan_impl(
         d0_probs: dict[int, float] = {}
         m_curves: list[list[tuple[int, float]]] = []
         d_mems: dict[int, list[tuple[int, float]]] = {}
-        for mi, (dep_id, bdict, al_sv, is_d0) in enumerate(members):
+        b_p_any = 0.0
+        for mi, (dep_id, bdict, al_sv, is_d0, p_any) in enumerate(members):
             m_curves.append(al_sv)
+            if p_any > b_p_any:
+                b_p_any = p_any
             if is_d0:
                 d0_mems.append((dep_id, bdict))
-                eff_p = priors.get_bundle_day0_prob(
-                    dep_id,
-                    deployments[dep_id].team_id,
-                    bdict,
-                    dep_curve_exps[dep_id],
-                    advisories,
-                )
+                # Per-advisory `p_still_open` is already baked into `al_sv`; apply Day-0 team HMM here.
+                eff_p = priors.get_team_exec(deployments[dep_id].team_id)
                 if eff_p < 0.9999:
                     d0_probs[mi] = eff_p
             for t, sv in al_sv:
@@ -1003,6 +1007,7 @@ def _build_plan_impl(
                     d_mems[t] = [(mi, sv)]
                 else:
                     dm.append((mi, sv))
+        bundle_p_any.append(b_p_any if b_p_any > 0.0 else 1.0)
         bundle_day0_members.append(d0_mems)
         bundle_day0_probs.append(d0_probs)
         bundles_data.append((m_curves, d_mems))
@@ -1015,14 +1020,14 @@ def _build_plan_impl(
         rem_keep = max(0, max_keep_indiv - len(d0_items))
         indiv_raw = d0_items + fut_items[:rem_keep]
 
-    plain_meta: list[tuple[str, dict[PackageKey, str], int, Optional[frozenset[tuple[str, str, VersionKey]]]]] = []
+    plain_meta: list[tuple[str, dict[PackageKey, str], int, Optional[frozenset[tuple[str, str, VersionKey]]], float]] = []
     plain_al_sv: list[list[tuple[int, float]]] = []
     plain_costs: list[int] = []
     plain_on_day: list[list[tuple[int, float]]] = [[] for _ in range(eff_h)]
 
-    for _, _, dep_id, bdict, cost, al_sv, sh_bkey in indiv_raw:
+    for _, _, dep_id, bdict, cost, al_sv, sh_bkey, p_any in indiv_raw:
         p_idx = len(plain_meta)
-        plain_meta.append((dep_id, bdict, cost, sh_bkey))
+        plain_meta.append((dep_id, bdict, cost, sh_bkey, p_any))
         plain_al_sv.append(al_sv)
         plain_costs.append(cost)
         for t, sv in al_sv:
@@ -1052,22 +1057,19 @@ def _build_plan_impl(
     d0_shared_pool: list[list[Any]] = []
 
     for p_idx, s_0 in plain_on_day[0]:
-        dep_id, bdict, cost, sh_bkey = plain_meta[p_idx]
+        dep_id, bdict, cost, sh_bkey, p_any = plain_meta[p_idx]
+        eff_fut_cost = p_any * cost
         best_alt = 0.0
         for s, sv_k in plain_al_sv[p_idx]:
             if s != 0:
-                v = sv_k - cost * pi[s]
+                v = sv_k - eff_fut_cost * pi[s]
                 if v > best_alt:
                     best_alt = v
         raw_surplus = s_0 - best_alt
         if raw_surplus > 0.0:
-            eff_p = priors.get_bundle_day0_prob(
-                dep_id,
-                deployments[dep_id].team_id,
-                bdict,
-                dep_curve_exps[dep_id],
-                advisories,
-            )
+            # Per-advisory `p_still_open` is already baked into `s_0`/`sv_k` and `eff_fut_cost`;
+            # apply Day-0 team execution reliability via exact Bellman scaling.
+            eff_p = priors.get_team_exec(deployments[dep_id].team_id)
             surplus = eff_p * raw_surplus
         else:
             surplus = raw_surplus
@@ -1079,9 +1081,9 @@ def _build_plan_impl(
 
     for bi in bundles_on_day[0]:
         m_curves, d_mems = bundles_data[bi]
-        k_b = bundle_costs[bi]
+        fut_slot_cost = bundle_p_any[bi] * bundle_costs[bi]
         v_without, open_without = solve_bundle_fl(
-            m_curves, d_mems, pi, slot_cost=k_b, forced_out=0, do_drop=True
+            m_curves, d_mems, pi, slot_cost=fut_slot_cost, forced_out=0, do_drop=True
         )
         d0_probs = bundle_day0_probs[bi]
         if d0_probs:
@@ -1101,11 +1103,11 @@ def _build_plan_impl(
             d_mems_eff = dict(d_mems)
             d_mems_eff[0] = adj_d0
             v_with, _ = solve_bundle_fl(
-                m_curves, d_mems_eff, pi, slot_cost=k_b, forced_in=0, do_drop=True
+                m_curves, d_mems_eff, pi, slot_cost=fut_slot_cost, forced_in=0, do_drop=True
             )
         else:
             v_with, _ = solve_bundle_fl(
-                m_curves, d_mems, pi, slot_cost=k_b, forced_in=0, do_drop=True
+                m_curves, d_mems, pi, slot_cost=fut_slot_cost, forced_in=0, do_drop=True
             )
         surplus = v_with - v_without
         tie_key = tuple(sorted((sk[0], sk[1]) for sk in bundle_keys[bi]))

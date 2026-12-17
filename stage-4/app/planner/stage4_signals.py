@@ -45,6 +45,8 @@ class ExecutionPriors:
     unconfirmed_pkg_plans: dict[tuple[str, PackageKey], list[tuple[int, VersionKey]]]
     # (dep_id, pk) -> True if a scan strictly after the last unconfirmed plan disproved it
     pkg_disproven_by_scan: set[tuple[str, PackageKey]]
+    # dep_id -> True if deployment has at least one active unconfirmed package plan
+    unconfirmed_deps: set[str]
     use_team_hmm: bool = True
     use_late_scan_dedup: bool = True
 
@@ -53,38 +55,16 @@ class ExecutionPriors:
             return 1.0
         return self.team_exec_prob.get(team_id, 1.0)
 
-    def get_pkg_still_open(
-        self,
-        dep_id: str,
-        team_id: str,
-        pk: PackageKey,
-        closing_advs: list[PlanAdvisory],
-    ) -> float:
-        """Return Bayesian posterior P(exposure still genuinely open in truth) in [min, 1.0]."""
+    def has_unconfirmed_dep(self, dep_id: str) -> bool:
+        return self.use_late_scan_dedup and dep_id in self.unconfirmed_deps
+
+    def has_unconfirmed_pkg(self, dep_id: str, pk: PackageKey) -> bool:
         if not self.use_late_scan_dedup:
-            return 1.0
+            return False
         key = (dep_id, pk)
-        if key in self.pkg_disproven_by_scan:
-            return 1.0
-        attempts = self.unconfirmed_pkg_plans.get(key)
-        if not attempts:
-            return 1.0
+        return key not in self.pkg_disproven_by_scan and key in self.unconfirmed_pkg_plans
 
-        # Filter to prior unconfirmed attempts whose target version would actually close
-        # at least one of the currently open advisories on `pk` (safe under range amendments!).
-        relevant_days: list[int] = []
-        for p_day, tgt_vk in attempts:
-            closes_any = False
-            for adv in closing_advs:
-                if not version_in_ranges(tgt_vk, adv.ranges):
-                    closes_any = True
-                    break
-            if closes_any:
-                relevant_days.append(p_day)
-
-        if not relevant_days:
-            return 1.0
-
+    def _posterior_from_days(self, team_id: str, relevant_days: list[int]) -> float:
         outage_hist = self.team_outage_by_day.get(team_id)
         p_all_fail = 1.0
         p_late_sum = 0.0
@@ -107,6 +87,59 @@ class ExecutionPriors:
         prob = p_all_fail / denom
         return prob if prob >= DEFAULT_MIN_STILL_OPEN else DEFAULT_MIN_STILL_OPEN
 
+    def get_adv_still_open(
+        self,
+        dep_id: str,
+        team_id: str,
+        pk: PackageKey,
+        adv: PlanAdvisory,
+    ) -> float:
+        """Return Bayesian posterior P(this specific exposure still genuinely open) in [min, 1.0]."""
+        if not self.use_late_scan_dedup:
+            return 1.0
+        key = (dep_id, pk)
+        if key in self.pkg_disproven_by_scan:
+            return 1.0
+        attempts = self.unconfirmed_pkg_plans.get(key)
+        if not attempts:
+            return 1.0
+
+        # Filter strictly to prior unconfirmed attempts whose target version actually closes `adv`
+        # (safe under range amendments and mixed advisories on the same package!).
+        adv_ranges = adv.ranges
+        relevant_days: list[int] = []
+        for p_day, tgt_vk in attempts:
+            if not version_in_ranges(tgt_vk, adv_ranges):
+                relevant_days.append(p_day)
+
+        if not relevant_days:
+            return 1.0
+
+        return self._posterior_from_days(team_id, relevant_days)
+
+    def get_pkg_still_open(
+        self,
+        dep_id: str,
+        team_id: str,
+        pk: PackageKey,
+        closing_advs: list[PlanAdvisory],
+    ) -> float:
+        """Return P(at least one advisory in `closing_advs` on `pk` is still genuinely open)."""
+        if not self.use_late_scan_dedup or not closing_advs:
+            return 1.0
+        key = (dep_id, pk)
+        if key in self.pkg_disproven_by_scan or key not in self.unconfirmed_pkg_plans:
+            return 1.0
+
+        p_open = 0.0
+        for adv in closing_advs:
+            po = self.get_adv_still_open(dep_id, team_id, pk, adv)
+            if po > p_open:
+                p_open = po
+                if p_open >= 0.9999:
+                    return 1.0
+        return p_open
+
     def get_bundle_still_open(
         self,
         dep_id: str,
@@ -114,24 +147,35 @@ class ExecutionPriors:
         bundle: dict[PackageKey, str],
         dep_exps_by_pkg: dict[PackageKey, list],
         advisories: dict[str, PlanAdvisory],
+        version_keys: dict[tuple[str, str], VersionKey] | None = None,
     ) -> float:
         """Return P(bundle closes at least one genuinely still-open exposure) in [min, 1.0]."""
-        if not self.use_late_scan_dedup:
+        if not self.use_late_scan_dedup or dep_id not in self.unconfirmed_deps:
             return 1.0
         p_open = 0.0
-        found_exp_pkg = False
-        for pk in bundle:
+        found_closed = False
+        for pk, tgt_ver in bundle.items():
             exps = dep_exps_by_pkg.get(pk)
             if not exps:
                 continue
-            found_exp_pkg = True
-            advs = [advisories[e.advisory_id] for e in exps]
-            po = self.get_pkg_still_open(dep_id, team_id, pk, advs)
-            if po > p_open:
-                p_open = po
-                if p_open >= 0.999:
-                    break
-        return p_open if found_exp_pkg else 1.0
+            eco = pk[0]
+            tgt_vk = (
+                version_keys.get((eco, tgt_ver))
+                if version_keys is not None
+                else None
+            )
+            if tgt_vk is None:
+                tgt_vk = parse_version(eco, tgt_ver)
+            for exp in exps:
+                adv = advisories[exp.advisory_id]
+                if not version_in_ranges(tgt_vk, adv.ranges):
+                    found_closed = True
+                    po = self.get_adv_still_open(dep_id, team_id, pk, adv)
+                    if po > p_open:
+                        p_open = po
+                        if p_open >= 0.9999:
+                            return 1.0
+        return p_open if found_closed else 1.0
 
     def get_bundle_day0_prob(
         self,
@@ -162,6 +206,7 @@ def infer_execution_priors(
             team_outage_by_day={},
             unconfirmed_pkg_plans={},
             pkg_disproven_by_scan=set(),
+            unconfirmed_deps=set(),
             use_team_hmm=use_team_hmm,
             use_late_scan_dedup=use_late_scan_dedup,
         )
@@ -291,12 +336,19 @@ def infer_execution_priors(
             else:
                 team_exec_prob[team_id] = max(DEFAULT_MIN_TEAM_EXEC, min(1.0, 1.0 - p_out))
 
+    unconfirmed_deps = {
+        dep_id
+        for (dep_id, pk) in unconfirmed_pkg_plans
+        if (dep_id, pk) not in pkg_disproven_by_scan
+    }
+
     return ExecutionPriors(
         day=day,
         team_exec_prob=team_exec_prob,
         team_outage_by_day=team_outage_by_day,
         unconfirmed_pkg_plans=unconfirmed_pkg_plans,
         pkg_disproven_by_scan=pkg_disproven_by_scan,
+        unconfirmed_deps=unconfirmed_deps,
         use_team_hmm=use_team_hmm,
         use_late_scan_dedup=use_late_scan_dedup,
     )

@@ -769,17 +769,19 @@ def _build_plan_impl(
                         precomputed_graph=eco_g,
                     )
                 if partial_single_ver is not None and best_bundle is not None and len(best_bundle) > 1:
-                    ub_s, _, _ = build_bundle_curve(
+                    _, al_s, _ = build_bundle_curve(
                         ctx=ctx, catalog=catalog, dep=dep, bundle={pk: partial_single_ver},
                         dep_exps_by_pkg=pmap_curve, allowed=[allowed[0]], eff_h=eff_h, adv_w=adv_w,
                         priors=priors,
                     )
-                    ub_b, _, _ = build_bundle_curve(
+                    _, al_b, _ = build_bundle_curve(
                         ctx=ctx, catalog=catalog, dep=dep, bundle=best_bundle,
                         dep_exps_by_pkg=pmap_curve, allowed=[allowed[0]], eff_h=eff_h, adv_w=adv_w,
                         priors=priors,
                     )
-                    if ub_s > 0.0 and (ub_b <= 0.0 or (eco == "plain" and ub_s > ub_b / len(best_bundle))):
+                    val_s = al_s[0][1]
+                    val_b = al_b[0][1]
+                    if val_s > 0.0 and (val_b <= 0.0 or (eco == "plain" and val_s > val_b / len(best_bundle))):
                         best_bundle = {pk: partial_single_ver}
                 elif best_bundle is None and partial_single_ver is not None:
                     best_bundle = {pk: partial_single_ver}
@@ -805,23 +807,24 @@ def _build_plan_impl(
                 adv_w=adv_w,
                 priors=priors,
             )
-            if ub <= 0.0:
+            act_val = ub if is_day0 else al_sv[0][1]
+            if act_val <= 0.0:
                 continue
 
             cost = len(best_bundle)
             if eco == "plain":
-                plain_actions.append((dep_id, best_bundle, cost, ub, al_sv, is_day0, p_any))
+                plain_actions.append((dep_id, best_bundle, cost, act_val, al_sv, is_day0, p_any))
             else:
                 sa_idx = len(shared_actions)
-                shared_actions.append((dep_id, eco, best_bundle, cost, ub, al_sv, is_day0, p_any))
+                shared_actions.append((dep_id, eco, best_bundle, cost, act_val, al_sv, is_day0, p_any))
                 if cost == 1 and valid_clean_vers:
                     shared_single_clean_choices.setdefault(pk, []).append(
-                        (sa_idx, tuple(valid_clean_vers), ub)
+                        (sa_idx, tuple(valid_clean_vers), act_val)
                     )
                 elif cost >= 2:
                     for b_pk, b_ver in best_bundle.items():
                         vmap = bundle_used_vers.setdefault(b_pk, {})
-                        vmap[b_ver] = vmap.get(b_ver, 0.0) + ub
+                        vmap[b_ver] = vmap.get(b_ver, 0.0) + act_val
 
     # 2c. Shared-Slot Consensus Version Alignment for non-plain single clean upgrades:
     # Unify deployments that have overlapping valid clean versions onto the highest-value

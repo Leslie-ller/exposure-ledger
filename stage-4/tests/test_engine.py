@@ -1268,3 +1268,183 @@ def test_stage4_late_scan_per_advisory_mixed_on_same_package() -> None:
         ("wd1", "wren", "a", "3.0.0"),
         ("wd2", "wren", "a", "3.0.0"),
     }
+
+
+def test_stage4_newly_introduced_advisory_late_scan_accounting():
+    """Newly introduced advisories never borrow unrelated closed-exposure late-scan discounts.
+
+    Covers:
+    1. Exact Day-0 curve penalty: prior unconfirmed `a -> 2.0.0` (outside `N: >=3.0.0`) leaves
+       `p_new_0(N) == 1.0`, so `cost(N)` matches the no-prior-plan ground truth exactly.
+    2. Plan-decision flip with competing clean exposure `Q`: net-harmful `a -> 3.0.0` (`ub < 0`)
+       loses to positive-EV `q -> 2.0.0` (`slots=1`, Rule 4 satisfied).
+    3. Accepted-only exposure on `a` (excluded from Rule 4): net-harmful `a -> 3.0.0` is NOT
+       scheduled (`[]`).
+    4. Positive controls: prior unconfirmed `a -> 3.0.0` (in `N`), prior `a -> 2.0.0` with
+       `N: [2.0.0, 4.0.0)` (already entered `N`), and prior yanked `a -> 4.0.0` (`>= 3.0.0`,
+       making `3.0.0` a no-op if `4.0.0` succeeded) properly discount `N`.
+    5. Step-5 Bellman consistency: at `t > 0`, `p_new_fut = min(p_any, p_new_0)` matches
+       `eff_fut_cost = p_any * cost`, preserving exact two-stage value-of-information.
+    """
+    from dataclasses import replace
+
+    from app.engine import _build_plan_impl
+    from app.planner.scheduler import build_bundle_curve, compute_advisory_weights
+
+    all_days = frozenset({0, 1, 2, 3, 4, 5, 6})
+    dep_a = PlanDeployment("d1", "t1", 2, all_days, {("plain", "a"): "1.0.0"}, last_scan_day=1)
+    rels_a = {("plain", "a"): ["1.0.0", "2.0.0", "3.0.0"]}
+
+    adv_a90 = PlanAdvisory("A", "plain", "a", (_vrange("plain", None, "2.0.0"),), 90, 0, 0, None)
+    adv_a82 = PlanAdvisory("A", "plain", "a", (_vrange("plain", None, "2.0.0"),), 82, 0, 0, None)
+    adv_n = PlanAdvisory("N", "plain", "a", (_vrange("plain", "3.0.0", None),), 80, 0, 0, None)
+
+    def _eval_curve(c: PlanningContext, allowed: list[int], dep_obj: PlanDeployment = dep_a):
+        cat = ReleaseCatalog(c)
+        aw = compute_advisory_weights(c.day, c.advisories, 15)
+        pri = infer_execution_priors(c, use_team_hmm=True, use_late_scan_dedup=True)
+        exps_a = [e for e in c.open_exposures if e.deployment_id == dep_obj.deployment_id and e.package == "a"]
+        return build_bundle_curve(
+            ctx=c,
+            catalog=cat,
+            dep=dep_obj,
+            bundle={("plain", "a"): "3.0.0"},
+            dep_exps_by_pkg={("plain", "a"): exps_a},
+            allowed=allowed,
+            eff_h=15,
+            adv_w=aw,
+            priors=pri,
+        )
+
+    # Case 1: Exact Day-0 cost of N is completely undiscounted when prior unconfirmed plan was a -> 2.0.0.
+    ctx_base = _make_context(
+        day=3,
+        slots=1,
+        deployments=[dep_a],
+        advisories=[adv_a90, adv_n],
+        exposures=[PlanExposure("d1", "A", "plain", "a", "1.0.0", 0, 7)],
+        releases=rels_a,
+        recent_plans=((2, (PlannedUpgrade("d1", "plain", "a", "2.0.0"),)),),
+    )
+    pri_base = infer_execution_priors(ctx_base)
+    vk_3 = ctx_base.version_keys[("plain", "3.0.0")]
+    p_a = pri_base.get_adv_still_open("d1", "t1", ("plain", "a"), adv_a90)
+    assert 0.70 < p_a < 0.78
+    assert pri_base.get_adv_newly_introduced("d1", "t1", ("plain", "a"), adv_n, vk_3) == 1.0
+
+    no_p_no_n, _, _ = _eval_curve(replace(ctx_base, recent_plans=(), advisories={"A": adv_a90}), [0])
+    no_p_with_n, _, _ = _eval_curve(replace(ctx_base, recent_plans=()), [0])
+    with_p_no_n, _, p_any_base = _eval_curve(replace(ctx_base, advisories={"A": adv_a90}), [0])
+    with_p_with_n, _, _ = _eval_curve(ctx_base, [0])
+
+    cost_true_n = no_p_no_n - no_p_with_n
+    cost_with_prior_n = with_p_no_n - with_p_with_n
+    assert abs(cost_with_prior_n - cost_true_n) < 1e-6
+    assert abs(p_any_base - p_a) < 1e-9
+
+    # Case 2: Competing positive-EV exposure Q on plain/q (slots=1) beats net-harmful a -> 3.0.0.
+    dep_aq = PlanDeployment(
+        "d1",
+        "t1",
+        2,
+        all_days,
+        {("plain", "a"): "1.0.0", ("plain", "q"): "1.0.0"},
+        last_scan_day=1,
+    )
+    adv_q = PlanAdvisory("Q", "plain", "q", (_vrange("plain", None, "2.0.0"),), 1, 0, 0, None)
+    ctx_flip_q = _make_context(
+        day=3,
+        slots=1,
+        deployments=[dep_aq],
+        advisories=[adv_a82, adv_n, adv_q],
+        exposures=[
+            PlanExposure("d1", "A", "plain", "a", "1.0.0", 0, 30),
+            PlanExposure("d1", "Q", "plain", "q", "1.0.0", 0, 90),
+        ],
+        releases={("plain", "a"): ["1.0.0", "2.0.0", "3.0.0"], ("plain", "q"): ["1.0.0", "2.0.0"]},
+        yanked={("plain", "a"): ["2.0.0"]},
+        recent_plans=((2, (PlannedUpgrade("d1", "plain", "a", "2.0.0"),)),),
+    )
+    net_a3_day0, _, _ = _eval_curve(ctx_flip_q, [0], dep_obj=dep_aq)
+    assert net_a3_day0 < -1000.0
+    plan_dedup_on = build_plan(ctx_flip_q)
+    assert_stage3_plan_valid(ctx_flip_q, plan_dedup_on)
+    assert [(u.deployment_id, u.package, u.version) for u in plan_dedup_on] == [("d1", "q", "2.0.0")]
+    # Without dedup, A is 100% open (sev 82 > sev 80), so a -> 3.0.0 beats tiny Q (sev 1).
+    plan_dedup_off = _build_plan_impl(ctx_flip_q, use_team_hmm=True, use_late_scan_dedup=False)
+    assert_stage3_plan_valid(ctx_flip_q, plan_dedup_off)
+    assert [(u.deployment_id, u.package, u.version) for u in plan_dedup_off] == [("d1", "a", "3.0.0")]
+
+    # Case 3: Accepted-only exposure A (unique window before expiry, excluded from Rule 4) -> [].
+    dep_once = PlanDeployment("d1", "t1", 2, frozenset({3}), {("plain", "a"): "1.0.0"}, last_scan_day=1)
+    ctx_acc = _make_context(
+        day=3,
+        slots=1,
+        deployments=[dep_once],
+        advisories=[adv_a82, adv_n],
+        exposures=[PlanExposure("d1", "A", "plain", "a", "1.0.0", 0, 30, accepted_until=3)],
+        releases=rels_a,
+        yanked={("plain", "a"): ["2.0.0"]},
+        recent_plans=((2, (PlannedUpgrade("d1", "plain", "a", "2.0.0"),)),),
+    )
+    plan_acc = build_plan(ctx_acc)
+    assert_stage3_plan_valid(ctx_acc, plan_acc)
+    assert plan_acc == []
+
+    # Case 4a: Positive control — prior unconfirmed plan ALREADY targeted a -> 3.0.0 (enters N).
+    ctx_same = replace(ctx_base, recent_plans=((2, (PlannedUpgrade("d1", "plain", "a", "3.0.0"),)),))
+    pri_same = infer_execution_priors(ctx_same)
+    assert abs(pri_same.get_adv_newly_introduced("d1", "t1", ("plain", "a"), adv_n, vk_3) - p_a) < 1e-9
+    same_no_n, _, _ = _eval_curve(replace(ctx_same, advisories={"A": adv_a90}), [0])
+    same_with_n, _, _ = _eval_curve(ctx_same, [0])
+    assert abs((same_no_n - same_with_n) - p_a * cost_true_n) < 1e-3
+
+    # Case 4b: Prior unconfirmed plan a -> 2.0.0 already entered N=[2.0.0, 4.0.0), while B=<3.0.0 is fresh.
+    adv_b = PlanAdvisory("B", "plain", "a", (_vrange("plain", None, "3.0.0"),), 70, 0, 0, None)
+    adv_n_24 = PlanAdvisory("N24", "plain", "a", (_vrange("plain", "2.0.0", "4.0.0"),), 80, 0, 0, None)
+    ctx_entered = _make_context(
+        day=3,
+        slots=1,
+        deployments=[dep_a],
+        advisories=[adv_a90, adv_b, adv_n_24],
+        exposures=[
+            PlanExposure("d1", "A", "plain", "a", "1.0.0", 0, 7),
+            PlanExposure("d1", "B", "plain", "a", "1.0.0", 0, 14),
+        ],
+        releases=rels_a,
+        recent_plans=((2, (PlannedUpgrade("d1", "plain", "a", "2.0.0"),)),),
+    )
+    pri_ent = infer_execution_priors(ctx_entered)
+    assert abs(pri_ent.get_adv_still_open("d1", "t1", ("plain", "a"), adv_a90) - p_a) < 1e-9
+    assert pri_ent.get_adv_still_open("d1", "t1", ("plain", "a"), adv_b) == 1.0
+    assert abs(pri_ent.get_adv_newly_introduced("d1", "t1", ("plain", "a"), adv_n_24, vk_3) - p_a) < 1e-9
+    _, _, p_any_ent = _eval_curve(ctx_entered, [0, 1])
+    assert p_any_ent == 1.0
+
+    # Case 4c: Prior unconfirmed plan a -> 4.0.0 (yanked today) >= 3.0.0 makes a -> 3.0.0 a no-op if 4.0.0 succeeded.
+    adv_n_34 = PlanAdvisory("N34", "plain", "a", (_vrange("plain", "3.0.0", "4.0.0"),), 80, 0, 0, None)
+    ctx_higher = _make_context(
+        day=3,
+        slots=1,
+        deployments=[dep_a],
+        advisories=[adv_a90, adv_n_34],
+        exposures=[PlanExposure("d1", "A", "plain", "a", "1.0.0", 0, 7)],
+        releases={("plain", "a"): ["1.0.0", "2.0.0", "3.0.0", "4.0.0"]},
+        yanked={("plain", "a"): ["2.0.0", "4.0.0"]},
+        recent_plans=((2, (PlannedUpgrade("d1", "plain", "a", "4.0.0"),)),),
+    )
+    pri_hi = infer_execution_priors(ctx_higher)
+    assert abs(
+        pri_hi.get_adv_newly_introduced("d1", "t1", ("plain", "a"), adv_n_34, ctx_higher.version_keys[("plain", "3.0.0")])
+        - p_a
+    ) < 1e-9
+
+    # Case 5: Step-5 Bellman consistency — future day `t=1` uses `p_new_fut = min(p_any, p_new_0) = p_a`,
+    # matching `eff_fut_cost = p_any * cost` while `t=0` charges full `1.0 * C_N(0)`.
+    _, al_no_prior, _ = _eval_curve(replace(ctx_base, recent_plans=()), [0, 1])
+    _, al_with_prior, p_any_t = _eval_curve(ctx_base, [0, 1])
+    assert abs(p_any_t - p_a) < 1e-9
+    # At t=1: S_prior(1) == p_a * S_no_prior(1) (exact Bellman deferral value!).
+    assert abs(al_with_prior[1][1] - p_a * al_no_prior[1][1]) < 1e-3
+    # At t=0: S_prior(0) == p_a * S_A(0) - 1.0 * C_N(0) < p_a * S_no_prior(0) by exactly (1 - p_a) * C_N(0).
+    assert abs((p_a * al_no_prior[0][1] - al_with_prior[0][1]) - (1.0 - p_a) * cost_true_n) < 1e-3

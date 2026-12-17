@@ -210,7 +210,9 @@ def build_bundle_curve(
 
     Credits every open exposure closed by any package in `bundle` weighted by its exact
     per-advisory pending-late-scan probability `p_still_open`, and subtracts expected
-    risk of any new advisory opened by moving a package in `bundle` to a non-clean release.
+    risk of any new advisory opened by moving a package in `bundle` to a non-clean release:
+    at `t == 0` weighted by per-advisory `p_new_0 = P(not already exposed and V_pre < tgt_vk)`,
+    and at `t > 0` weighted by `min(p_any_open, p_new_0)` for exact Step-5 Bellman consistency.
     `p_any_open` is `max(p_still_open)` over contributing closed exposures (or `1.0`).
     """
     if not allowed:
@@ -226,10 +228,12 @@ def build_bundle_curve(
     check_late = priors is not None and priors.has_unconfirmed_dep(dep_id)
 
     ub_fp = 0
+    day0_extra_pen_fp = 0
     slope_b = 0.0
     slope_h = 0.0
     cliffs: list[tuple[int, float, float, float]] = []
     accepted_terms: list[tuple[int, int, float, float]] = []
+    non_clean_pkgs: list[tuple[PackageKey, VersionKey, set[str], bool]] = []
     p_any = 0.0
     has_contrib = False
 
@@ -306,8 +310,6 @@ def build_bundle_curve(
         eco = pk[0]
         tgt_vk = resolve_vk(ctx, eco, tgt_ver)
         open_aids: set[str] = set()
-        pkg_p_max = 0.0
-        pkg_has_contrib = False
 
         if open_exps:
             for exp in open_exps:
@@ -329,9 +331,6 @@ def build_bundle_curve(
                                 has_contrib = True
                                 if p_open > p_any:
                                     p_any = p_open
-                            pkg_has_contrib = True
-                            if p_open > pkg_p_max:
-                                pkg_p_max = p_open
                             accepted_terms.append((a_end, kov, p_open * wb, p_open * wh))
                         continue
                     if pkg_has_unconf:
@@ -342,9 +341,6 @@ def build_bundle_curve(
                         has_contrib = True
                         if p_open > p_any:
                             p_any = p_open
-                    pkg_has_contrib = True
-                    if p_open > pkg_p_max:
-                        pkg_p_max = p_open
                     if p_open >= 0.999999:
                         if kov <= 0:
                             ub_fp += v0_ov_i
@@ -382,10 +378,22 @@ def build_bundle_curve(
                                 wh4 = 4.0 * wh_p
                                 cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
 
-        # Subtract newly introduced advisories on pk (non-clean target)
-        pkg_advs = catalog.adv_by_pkg.get(pk)
-        if pkg_advs:
-            p_new = pkg_p_max if (pkg_has_unconf and pkg_has_contrib) else 1.0
+        non_clean_pkgs.append((pk, tgt_vk, open_aids, pkg_has_unconf))
+
+    p_any_eff = p_any if (check_late and has_contrib) else 1.0
+
+    # Subtract newly introduced advisories on any non-clean package target:
+    # - Day 0 (`t == 0`) executes before late scans arrive, so each newly introduced advisory
+    #   incurs its exact per-advisory probability `p_new_0 = P(not already in adv.ranges and V_pre < tgt_vk)`.
+    # - Future days (`t > 0`) execute only if at least one closed exposure is still open
+    #   (probability `p_any_eff`, matching Step 5's `p_any * cost * pi[s]`), so their curve
+    #   uses `p_new_fut = min(p_any_eff, p_new_0)`, and the Day-0-only excess `(p_new_0 - p_new_fut)`
+    #   is charged solely to Day 0 (`ub`).
+    if non_clean_pkgs:
+        for pk, tgt_vk, open_aids, pkg_has_unconf in non_clean_pkgs:
+            pkg_advs = catalog.adv_by_pkg.get(pk)
+            if not pkg_advs:
+                continue
             for adv in pkg_advs:
                 aid = adv.advisory_id
                 if aid in open_aids:
@@ -393,7 +401,13 @@ def build_bundle_curve(
                 if is_version_affected(tgt_vk, [adv]):
                     wb, wh, wb_s, wh_s, _, v0_far_i = adv_w[aid]
                     kov = fix_by_offset(adv.severity) + 1
-                    if p_new >= 0.999999:
+                    if pkg_has_unconf:
+                        p_new_0 = priors.get_adv_newly_introduced(dep_id, team_id, pk, adv, tgt_vk)  # type: ignore[union-attr]
+                    else:
+                        p_new_0 = 1.0
+                    p_new_fut = p_any_eff if p_any_eff < p_new_0 else p_new_0
+
+                    if p_new_fut >= 0.999999:
                         if kov >= eval_h:
                             ub_fp -= v0_far_i
                             slope_b -= wb
@@ -407,23 +421,32 @@ def build_bundle_curve(
                                 wh4 = -4.0 * wh
                                 cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
                     else:
-                        wb_p = p_new * wb
-                        wh_p = p_new * wh
+                        wb_p = p_new_fut * wb
+                        wh_p = p_new_fut * wh
                         if kov >= eval_h:
-                            ub_fp -= int(p_new * v0_far_i + 0.5)
+                            sub_fut = int(p_new_fut * v0_far_i + 0.5)
+                            ub_fp -= sub_fut
                             slope_b -= wb_p
                             slope_h -= wh_p
+                            if p_new_0 > p_new_fut + 1e-9:
+                                sub_0 = v0_far_i if p_new_0 >= 0.999999 else int(p_new_0 * v0_far_i + 0.5)
+                                day0_extra_pen_fp += sub_0 - sub_fut
                         else:
-                            ub_fp -= int(p_new * (wb_s * ub_b[kov] + wh_s * ub_h[kov]) + 0.5)
+                            v0_raw = wb_s * ub_b[kov] + wh_s * ub_h[kov]
+                            sub_fut = int(p_new_fut * v0_raw + 0.5)
+                            ub_fp -= sub_fut
                             slope_b -= wb_p
                             slope_h -= wh_p
+                            if p_new_0 > p_new_fut + 1e-9:
+                                sub_0 = int(v0_raw + 0.5) if p_new_0 >= 0.999999 else int(p_new_0 * v0_raw + 0.5)
+                                day0_extra_pen_fp += sub_0 - sub_fut
                             if kov < eff_h:
                                 wb4 = -4.0 * wb_p
                                 wh4 = -4.0 * wh_p
                                 cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
 
     ub_unacc = (dep.criticality * ub_fp) * INV_FP_SCALE
-    ub = ub_unacc
+    ub = ub_unacc if day0_extra_pen_fp == 0 else (dep.criticality * (ub_fp - day0_extra_pen_fp)) * INV_FP_SCALE
     if accepted_terms:
         for a_end, kov, wb, wh in accepted_terms:
             ub += crit * _accepted_exp_savings(a_end, kov, wb, wh, eval_h, pref_base, pref_haz, b_end, h_end)
@@ -435,7 +458,7 @@ def build_bundle_curve(
 
     if not cliffs and not accepted_terms:
         for t in allowed:
-            s_val = ub_unacc if t == 0 else ub_unacc - c_slope_b * pref_base[t] - c_slope_h * pref_haz[t]
+            s_val = ub if t == 0 else ub_unacc - c_slope_b * pref_base[t] - c_slope_h * pref_haz[t]
             al_append((t, s_val))
     else:
         c_cliffs = [(kov, crit * cc, crit * wb4, crit * wh4) for kov, cc, wb4, wh4 in cliffs] if cliffs else ()
@@ -457,7 +480,7 @@ def build_bundle_curve(
                         )
             al_append((t, s_val))
 
-    return ub, al_sv, (p_any if (check_late and has_contrib) else 1.0)
+    return ub, al_sv, p_any_eff
 
 
 def solve_bundle_fl(

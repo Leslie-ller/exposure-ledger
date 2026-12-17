@@ -117,6 +117,41 @@ class ExecutionPriors:
 
         return self._posterior_from_days(team_id, relevant_days)
 
+    def get_adv_newly_introduced(
+        self,
+        dep_id: str,
+        team_id: str,
+        pk: PackageKey,
+        adv: PlanAdvisory,
+        tgt_vk: VersionKey,
+    ) -> float:
+        """Return Bayesian posterior P(upgrading `(dep_id, pk)` to `tgt_vk` newly introduces `adv`).
+
+        A prior unconfirmed attempt `(p_day, prev_vk)` prevents `tgt_vk` from newly introducing
+        `adv` only if executing `prev_vk` would already expose `dep_id` to `adv`
+        (`version_in_ranges(prev_vk, adv.ranges)`) or already move `dep_id` to at least `tgt_vk`
+        (`prev_vk >= tgt_vk`, making today's upgrade to `tgt_vk` a no-op).
+        """
+        if not self.use_late_scan_dedup:
+            return 1.0
+        key = (dep_id, pk)
+        if key in self.pkg_disproven_by_scan:
+            return 1.0
+        attempts = self.unconfirmed_pkg_plans.get(key)
+        if not attempts:
+            return 1.0
+
+        adv_ranges = adv.ranges
+        relevant_days: list[int] = []
+        for p_day, prev_vk in attempts:
+            if prev_vk >= tgt_vk or version_in_ranges(prev_vk, adv_ranges):
+                relevant_days.append(p_day)
+
+        if not relevant_days:
+            return 1.0
+
+        return self._posterior_from_days(team_id, relevant_days)
+
     def get_pkg_still_open(
         self,
         dep_id: str,

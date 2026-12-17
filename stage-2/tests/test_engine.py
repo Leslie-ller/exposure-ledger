@@ -479,3 +479,129 @@ def test_latency_under_max_scale_synthetic() -> None:
     # Verify baseline_plan is also valid on the same context
     bplan = baseline_plan(ctx)
     assert_plan_valid(ctx, bplan)
+
+
+def test_shared_slot_bundle_outscores_single_plain_exposure() -> None:
+    """One shared slot closing 4 heron deployments beats one plain slot on a single deployment."""
+    deps = [
+        PlanDeployment("d_plain", "t1", 3, frozenset({0}), {("plain", "libx"): "1.0.0"}),
+    ] + [
+        PlanDeployment(f"d_h{i}", "t1", 2, frozenset({0}), {("heron", "libz"): "1.0"})
+        for i in range(1, 5)
+    ]
+    adv_p = PlanAdvisory("AP", "plain", "libx", (_vrange("plain", "1.0.0", "1.1.0"),), 75, 100, 0, None)
+    adv_h = PlanAdvisory("AH", "heron", "libz", (_vrange("heron", "1.0", "1.1"),), 70, 100, 0, None)
+    exps = [
+        PlanExposure("d_plain", "AP", "plain", "libx", "1.0.0", 0, 30),
+    ] + [
+        PlanExposure(f"d_h{i}", "AH", "heron", "libz", "1.0", 0, 30)
+        for i in range(1, 5)
+    ]
+    ctx = _make_context(
+        day=0,
+        slots=1,
+        deployments=deps,
+        advisories=[adv_p, adv_h],
+        exposures=exps,
+        releases={
+            ("plain", "libx"): ["1.0.0", "1.1.0"],
+            ("heron", "libz"): ["1.0", "1.1"],
+        },
+    )
+    plan = build_plan(ctx)
+    assert_plan_valid(ctx, plan)
+    assert compute_slot_cost(plan, ctx.version_keys) == 1
+    assert {u.deployment_id for u in plan} == {"d_h1", "d_h2", "d_h3", "d_h4"}
+
+
+def test_future_freeze_awareness_prioritizes_about_to_freeze_deployment() -> None:
+    """When two equal deployments compete for 1 slot today, prioritize the one frozen tomorrow."""
+    deps = [
+        PlanDeployment("d_free", "t1", 4, frozenset(range(7)), {("plain", "liba"): "1.0.0"}),
+        PlanDeployment("d_freeze_soon", "t1", 4, frozenset(range(7)), {("plain", "libb"): "1.0.0"}),
+    ]
+    adv_a = PlanAdvisory("AA", "plain", "liba", (_vrange("plain", "1.0.0", "1.1.0"),), 85, 200, 0, None)
+    adv_b = PlanAdvisory("AB", "plain", "libb", (_vrange("plain", "1.0.0", "1.1.0"),), 85, 200, 0, None)
+    exps = [
+        PlanExposure("d_free", "AA", "plain", "liba", "1.0.0", 0, 30),
+        PlanExposure("d_freeze_soon", "AB", "plain", "libb", "1.0.0", 0, 30),
+    ]
+    ctx = _make_context(
+        day=10,
+        slots=1,
+        deployments=deps,
+        advisories=[adv_a, adv_b],
+        exposures=exps,
+        releases={
+            ("plain", "liba"): ["1.0.0", "1.1.0"],
+            ("plain", "libb"): ["1.0.0", "1.1.0"],
+        },
+        freezes={"d_freeze_soon": [(11, 22)]},
+    )
+    plan = build_plan(ctx)
+    assert_plan_valid(ctx, plan)
+    assert [u.deployment_id for u in plan] == ["d_freeze_soon"]
+
+
+def test_zero_cost_piggyback_clean_and_no_regression_on_dirty_target() -> None:
+    """Clean shared slot piggybacks unexposed outdated deps; dirty target never regresses clean deps."""
+    # Case 1: clean target piggybacks unexposed deployment d2 for 0 extra slots
+    deps = [
+        PlanDeployment("d1", "t1", 4, frozenset({0}), {("wren", "libw"): "1.0.0"}),
+        PlanDeployment("d2", "t1", 3, frozenset({0}), {("wren", "libw"): "1.1.0"}),
+    ]
+    adv = PlanAdvisory("AW", "wren", "libw", (_vrange("wren", "1.0.0", "1.1.0"),), 80, 100, 0, None)
+    ctx_clean = _make_context(
+        day=0,
+        slots=1,
+        deployments=deps,
+        advisories=[adv],
+        exposures=[PlanExposure("d1", "AW", "wren", "libw", "1.0.0", 0, 30)],
+        releases={("wren", "libw"): ["1.0.0", "1.1.0", "1.2.0"]},
+    )
+    plan_clean = build_plan(ctx_clean)
+    assert_plan_valid(ctx_clean, plan_clean)
+    assert compute_slot_cost(plan_clean, ctx_clean.version_keys) == 1
+    assert {(u.deployment_id, u.version) for u in plan_clean} == {("d1", "1.2.0"), ("d2", "1.2.0")}
+
+    # Case 2: dirty target 1.2.0 (affected by AW2) must NOT piggyback unexposed d_clean at 1.1.0
+    adv2 = PlanAdvisory("AW2", "wren", "libw", (_vrange("wren", "1.2.0", None),), 95, 500, 0, 0)
+    deps_dirty = [
+        PlanDeployment("d1", "t1", 4, frozenset({0}), {("wren", "libw"): "1.0.0"}),
+        PlanDeployment("d_clean", "t1", 5, frozenset({0}), {("wren", "libw"): "1.1.0"}),
+    ]
+    # Suppose 1.1.0 is yanked so the only closing target for d1 is dirty 1.2.0
+    ctx_dirty = _make_context(
+        day=0,
+        slots=1,
+        deployments=deps_dirty,
+        advisories=[adv, adv2],
+        exposures=[PlanExposure("d1", "AW", "wren", "libw", "1.0.0", 0, 30)],
+        releases={("wren", "libw"): ["1.0.0", "1.1.0", "1.2.0"]},
+        yanked={("wren", "libw"): ["1.1.0"]},
+    )
+    plan_dirty = build_plan(ctx_dirty)
+    assert_plan_valid(ctx_dirty, plan_dirty)
+    assert [(u.deployment_id, u.version) for u in plan_dirty] == [("d1", "1.2.0")]
+
+
+def test_proactive_spare_slots_upgrade_outdated_non_yanked_clean() -> None:
+    """When no open exposures remain, spare slots upgrade outdated packages to latest non-yanked clean."""
+    deps = [
+        PlanDeployment("d1", "t1", 5, frozenset({0}), {("heron", "libh"): "1.0"}),
+        PlanDeployment("d2", "t1", 4, frozenset({0}), {("heron", "libh"): "1.0"}),
+    ]
+    ctx = _make_context(
+        day=0,
+        slots=1,
+        deployments=deps,
+        advisories=[],
+        exposures=[],
+        releases={("heron", "libh"): ["1.0", "2.0", "3.0"]},
+        yanked={("heron", "libh"): ["3.0"]},
+    )
+    plan = build_plan(ctx)
+    assert_plan_valid(ctx, plan)
+    assert compute_slot_cost(plan, ctx.version_keys) == 1
+    assert {(u.deployment_id, u.version) for u in plan} == {("d1", "2.0"), ("d2", "2.0")}
+

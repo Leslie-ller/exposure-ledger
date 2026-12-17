@@ -168,6 +168,31 @@ def compute_advisory_weights(
     return adv_w
 
 
+def _accepted_exp_savings(
+    k0: int,
+    kov: int,
+    wb: float,
+    wh: float,
+    eval_h: int,
+    pref_base: tuple[float, ...],
+    pref_haz: tuple[float, ...],
+    b_end: float,
+    h_end: float,
+) -> float:
+    """Exact discounted risk saved on days `[k0, eval_h)` with 5x overdue cliff at `kov`."""
+    if k0 >= eval_h:
+        return 0.0
+    if kov <= k0:
+        return 5.0 * (wb * (b_end - pref_base[k0]) + wh * (h_end - pref_haz[k0]))
+    if kov >= eval_h:
+        return wb * (b_end - pref_base[k0]) + wh * (h_end - pref_haz[k0])
+    b_1x = pref_base[kov] - pref_base[k0]
+    h_1x = pref_haz[kov] - pref_haz[k0]
+    b_5x = b_end - pref_base[kov]
+    h_5x = h_end - pref_haz[kov]
+    return wb * (b_1x + 5.0 * b_5x) + wh * (h_1x + 5.0 * h_5x)
+
+
 def build_bundle_curve(
     *,
     ctx: PlanningContext,
@@ -187,8 +212,9 @@ def build_bundle_curve(
     if not allowed:
         return 0.0, []
 
-    eval_h, pref_base, pref_haz, ub_b, ub_h, _, _, _, _ = HORIZON_TABLES[eff_h]
-    day_m1 = ctx.day - 1
+    eval_h, pref_base, pref_haz, ub_b, ub_h, b_end, h_end, _, _ = HORIZON_TABLES[eff_h]
+    day = ctx.day
+    day_m1 = day - 1
     advisories = ctx.advisories
     crit = float(dep.criticality)
 
@@ -196,6 +222,7 @@ def build_bundle_curve(
     slope_b = 0.0
     slope_h = 0.0
     cliffs: list[tuple[int, float, float, float]] = []
+    accepted_terms: list[tuple[int, int, float, float]] = []
 
     for pk, tgt_ver in bundle.items():
         open_exps = dep_exps_by_pkg.get(pk)
@@ -205,6 +232,12 @@ def build_bundle_curve(
                 for exp in open_exps:
                     wb, wh, wb_s, wh_s, v0_ov_i, v0_far_i = adv_w[exp.advisory_id]
                     kov = exp.fix_by - day_m1
+                    acc_until = exp.accepted_until
+                    if acc_until is not None and acc_until >= day:
+                        a_end = acc_until - day + 1
+                        if a_end < eval_h:
+                            accepted_terms.append((a_end, kov, wb, wh))
+                        continue
                     if kov <= 0:
                         ub_fp += v0_ov_i
                         slope_b += 5.0 * wb
@@ -235,6 +268,12 @@ def build_bundle_curve(
                 if not is_version_affected(tgt_vk, [adv]):
                     wb, wh, wb_s, wh_s, v0_ov_i, v0_far_i = adv_w[aid]
                     kov = exp.fix_by - day_m1
+                    acc_until = exp.accepted_until
+                    if acc_until is not None and acc_until >= day:
+                        a_end = acc_until - day + 1
+                        if a_end < eval_h:
+                            accepted_terms.append((a_end, kov, wb, wh))
+                        continue
                     if kov <= 0:
                         ub_fp += v0_ov_i
                         slope_b += 5.0 * wb
@@ -275,28 +314,39 @@ def build_bundle_curve(
                             wh4 = -4.0 * wh
                             cliffs.append((kov, wb4 * pref_base[kov] + wh4 * pref_haz[kov], wb4, wh4))
 
-    ub = (dep.criticality * ub_fp) * INV_FP_SCALE
+    ub_unacc = (dep.criticality * ub_fp) * INV_FP_SCALE
+    ub = ub_unacc
+    if accepted_terms:
+        for a_end, kov, wb, wh in accepted_terms:
+            ub += crit * _accepted_exp_savings(a_end, kov, wb, wh, eval_h, pref_base, pref_haz, b_end, h_end)
+
     c_slope_b = crit * slope_b
     c_slope_h = crit * slope_h
     al_sv: list[tuple[int, float]] = []
     al_append = al_sv.append
 
-    if not cliffs:
+    if not cliffs and not accepted_terms:
         for t in allowed:
-            s_val = ub if t == 0 else ub - c_slope_b * pref_base[t] - c_slope_h * pref_haz[t]
+            s_val = ub_unacc if t == 0 else ub_unacc - c_slope_b * pref_base[t] - c_slope_h * pref_haz[t]
             al_append((t, s_val))
     else:
-        c_cliffs = [(kov, crit * cc, crit * wb4, crit * wh4) for kov, cc, wb4, wh4 in cliffs]
+        c_cliffs = [(kov, crit * cc, crit * wb4, crit * wh4) for kov, cc, wb4, wh4 in cliffs] if cliffs else ()
         for t in allowed:
             if t == 0:
                 s_val = ub
             else:
                 bt = pref_base[t]
                 ht = pref_haz[t]
-                s_val = ub - c_slope_b * bt - c_slope_h * ht
+                s_val = ub_unacc - c_slope_b * bt - c_slope_h * ht
                 for kov, cc, wb4, wh4 in c_cliffs:
                     if kov <= t:
                         s_val += cc - wb4 * bt - wh4 * ht
+                if accepted_terms:
+                    for a_end, kov, wb, wh in accepted_terms:
+                        k0 = t if t >= a_end else a_end
+                        s_val += crit * _accepted_exp_savings(
+                            k0, kov, wb, wh, eval_h, pref_base, pref_haz, b_end, h_end
+                        )
             al_append((t, s_val))
 
     return ub, al_sv

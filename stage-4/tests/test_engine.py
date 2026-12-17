@@ -989,3 +989,139 @@ def test_stage4_dynamic_fix_by_after_severity_amendment() -> None:
     plan = build_plan(ctx)
     assert_stage3_plan_valid(ctx, plan)
     assert [(u.deployment_id, u.package) for u in plan] == [("d1", "p1")]
+
+
+def test_challenger_unique_window_before_acceptance_expiry() -> None:
+    """Challenger Point 4: accepted through d10, next window d17 -> today avoids d11..d16 risk."""
+    # d1: high-crit, exploited exposure accepted until d10 (a_end=1), next window d17 (wait=7)!
+    # d2: low-crit, unaccepted exposure with daily windows (wait=1), low severity!
+    d1 = PlanDeployment("d1", "t1", 5, frozenset({3}), {("plain", "a"): "1.0.0"})
+    d2 = PlanDeployment("d2", "t1", 1, frozenset({0, 1, 2, 3, 4, 5, 6}), {("plain", "b"): "1.0.0"})
+    adv_a = PlanAdvisory("A1", "plain", "a", (_vrange("plain", "1.0.0", "2.0.0"),), 95, 500, 0, 0)
+    adv_b = PlanAdvisory("A2", "plain", "b", (_vrange("plain", "1.0.0", "2.0.0"),), 30, 0, 0, None)
+    exps = [
+        PlanExposure("d1", "A1", "plain", "a", "1.0.0", 0, 7, accepted_until=10),
+        PlanExposure("d2", "A2", "plain", "b", "1.0.0", 0, 180, accepted_until=None),
+    ]
+    ctx = _make_context(
+        day=10,
+        slots=1,
+        deployments=[d1, d2],
+        advisories=[adv_a, adv_b],
+        exposures=exps,
+        releases={("plain", "a"): ["1.0.0", "2.0.0"], ("plain", "b"): ["1.0.0", "2.0.0"]},
+    )
+    plan = build_plan(ctx)
+    assert_stage3_plan_valid(ctx, plan)
+    # Avoiding 6 days (d11..d16) of crit=5*sev=95*10*5=23750/day beats 1 day of crit=1*sev=30=30/day!
+    assert [(u.deployment_id, u.package, u.version) for u in plan] == [("d1", "a", "2.0.0")]
+
+
+def test_stage4_team_outage_hmm_redirects_scarce_slots_without_breaking_rule4() -> None:
+    """Team with multiple unconfirmed recent plans is discounted on contended days, never pruned from Rule 4."""
+    # Team t_bad had 3 deployments planned yesterday (day 9), all still at 1.0.0 today (day 10)
+    # Team t_ok had 2 deployments planned yesterday (day 9), both confirmed at 2.0.0 today (day 10)
+    d_bad1 = PlanDeployment("b1", "t_bad", 4, frozenset({3}), {("plain", "p"): "1.0.0"}, last_scan_day=0)
+    d_bad2 = PlanDeployment("b2", "t_bad", 4, frozenset({3}), {("plain", "p"): "1.0.0"}, last_scan_day=0)
+    d_bad3 = PlanDeployment("b3", "t_bad", 4, frozenset({3}), {("plain", "p"): "1.0.0"}, last_scan_day=0)
+    d_ok1 = PlanDeployment("o1", "t_ok", 4, frozenset({3}), {("plain", "q"): "2.0.0", ("plain", "p"): "1.0.0"}, last_scan_day=10)
+    d_ok2 = PlanDeployment("o2", "t_ok", 4, frozenset({3}), {("plain", "q"): "2.0.0"}, last_scan_day=10)
+
+    adv_p = PlanAdvisory("AP", "plain", "p", (_vrange("plain", "1.0.0", "2.0.0"),), 85, 200, 0, None)
+    exps = [
+        PlanExposure("b1", "AP", "plain", "p", "1.0.0", 0, 30),
+        PlanExposure("b2", "AP", "plain", "p", "1.0.0", 0, 30),
+        PlanExposure("b3", "AP", "plain", "p", "1.0.0", 0, 30),
+        PlanExposure("o1", "AP", "plain", "p", "1.0.0", 0, 30),
+    ]
+    recent = (
+        (
+            9,
+            (
+                PlannedUpgrade("b1", "plain", "p", "2.0.0"),
+                PlannedUpgrade("b2", "plain", "p", "2.0.0"),
+                PlannedUpgrade("b3", "plain", "p", "2.0.0"),
+                PlannedUpgrade("o1", "plain", "q", "2.0.0"),
+                PlannedUpgrade("o2", "plain", "q", "2.0.0"),
+            ),
+        ),
+    )
+    rels = {("plain", "p"): ["1.0.0", "2.0.0"], ("plain", "q"): ["1.0.0", "2.0.0"]}
+
+    # Contended (1 slot): MUST pick healthy team's o1 over outage team's b1..b3!
+    ctx_1 = _make_context(
+        day=10,
+        slots=1,
+        deployments=[d_bad1, d_bad2, d_bad3, d_ok1, d_ok2],
+        advisories=[adv_p],
+        exposures=exps,
+        releases=rels,
+        recent_plans=recent,
+    )
+    plan_1 = build_plan(ctx_1)
+    assert_stage3_plan_valid(ctx_1, plan_1)
+    assert [(u.deployment_id, u.package) for u in plan_1] == [("o1", "p")]
+
+    # Uncontended (4 slots): Rule 4 requires ALL 4 deployments to be planned (priors NEVER prune Rule 4!)
+    ctx_4 = _make_context(
+        day=10,
+        slots=4,
+        deployments=[d_bad1, d_bad2, d_bad3, d_ok1, d_ok2],
+        advisories=[adv_p],
+        exposures=exps,
+        releases=rels,
+        recent_plans=recent,
+    )
+    plan_4 = build_plan(ctx_4)
+    assert_stage3_plan_valid(ctx_4, plan_4)
+    assert {u.deployment_id for u in plan_4} == {"b1", "b2", "b3", "o1"}
+
+
+def test_stage4_late_scan_dedup_vs_scan_disproven_retry() -> None:
+    """Repeatedly unconfirmed healthy deployment is deprioritized vs fresh/scan-disproven one."""
+    # d_late: healthy team, planned on days 8 & 9, no scan since day 0 -> likely pending late scan!
+    # d_fresh: healthy team, identical exposure, never planned yet -> 100% genuinely open!
+    # d_ok: confirmed healthy team anchor
+    d_late = PlanDeployment("d1", "t1", 4, frozenset({3}), {("plain", "p"): "1.0.0"}, last_scan_day=0)
+    d_fresh = PlanDeployment("d2", "t1", 4, frozenset({3}), {("plain", "p"): "1.0.0"}, last_scan_day=0)
+    d_ok = PlanDeployment("d3", "t1", 4, frozenset({3}), {("plain", "q"): "2.0.0"}, last_scan_day=10)
+
+    adv_p = PlanAdvisory("AP", "plain", "p", (_vrange("plain", "1.0.0", "2.0.0"),), 80, 100, 0, None)
+    exps = [
+        PlanExposure("d1", "AP", "plain", "p", "1.0.0", 0, 30),
+        PlanExposure("d2", "AP", "plain", "p", "1.0.0", 0, 30),
+    ]
+    recent = (
+        (8, (PlannedUpgrade("d1", "plain", "p", "2.0.0"), PlannedUpgrade("d3", "plain", "q", "2.0.0"))),
+        (9, (PlannedUpgrade("d1", "plain", "p", "2.0.0"),)),
+    )
+    rels = {("plain", "p"): ["1.0.0", "2.0.0"], ("plain", "q"): ["1.0.0", "2.0.0"]}
+
+    ctx = _make_context(
+        day=10,
+        slots=1,
+        deployments=[d_late, d_fresh, d_ok],
+        advisories=[adv_p],
+        exposures=exps,
+        releases=rels,
+        recent_plans=recent,
+    )
+    plan = build_plan(ctx)
+    assert_stage3_plan_valid(ctx, plan)
+    assert [(u.deployment_id, u.package) for u in plan] == [("d2", "p")]
+
+    # If d1 receives a scan strictly AFTER day 9 (last_scan_day=10) still reporting 1.0.0,
+    # it is disproven (genuinely failed!), so higher-crit d1 beats lower-crit d2 again!
+    d_disproven = PlanDeployment("d1", "t1", 5, frozenset({3}), {("plain", "p"): "1.0.0"}, last_scan_day=10)
+    ctx_dis = _make_context(
+        day=10,
+        slots=1,
+        deployments=[d_disproven, d_fresh, d_ok],
+        advisories=[adv_p],
+        exposures=exps,
+        releases=rels,
+        recent_plans=recent,
+    )
+    plan_dis = build_plan(ctx_dis)
+    assert_stage3_plan_valid(ctx_dis, plan_dis)
+    assert [(u.deployment_id, u.package) for u in plan_dis] == [("d1", "p")]

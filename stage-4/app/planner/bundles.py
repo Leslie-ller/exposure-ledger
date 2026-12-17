@@ -216,22 +216,20 @@ def is_single_upgrade_valid(
     return True
 
 
-def _extract_component(
+def _build_eco_graph(
     ctx: PlanningContext,
     catalog: ReleaseCatalog,
     dep: PlanDeployment,
     eco: str,
     existing_dep_upgrades: Mapping[PackageKey, str],
-    target_name: str,
-) -> Optional[
-    tuple[
-        list[str],
-        dict[str, VersionKey],
-        dict[str, tuple[RequirementSpec, ...]],
-        set[str],
-    ]
+) -> tuple[
+    set[str],
+    dict[str, VersionKey],
+    dict[str, tuple[RequirementSpec, ...]],
+    set[str],
+    dict[str, set[str]],
 ]:
-    """Compute the exact undirected connected component of `target_name` in `(dep, eco)`."""
+    """Build undirected dependency graph for `(dep, eco)` once (reusable across target packages)."""
     installed_set: set[str] = set()
     all_base_vks: dict[str, VersionKey] = {}
     all_base_reqs: dict[str, tuple[RequirementSpec, ...]] = {}
@@ -255,9 +253,6 @@ def _extract_component(
         all_base_vks[name] = vk
         all_base_reqs[name] = req_map.get((eco, name, vk), ())
 
-    if target_name not in installed_set or target_name in all_locked:
-        return None
-
     adj_undir: dict[str, set[str]] = {name: set() for name in installed_set}
     for name in installed_set:
         for req in all_base_reqs[name]:
@@ -271,6 +266,44 @@ def _extract_component(
                     if dst in installed_set:
                         adj_undir[name].add(dst)
                         adj_undir[dst].add(name)
+
+    return (installed_set, all_base_vks, all_base_reqs, all_locked, adj_undir)
+
+
+def _extract_component(
+    ctx: PlanningContext,
+    catalog: ReleaseCatalog,
+    dep: PlanDeployment,
+    eco: str,
+    existing_dep_upgrades: Mapping[PackageKey, str],
+    target_name: str,
+    precomputed_graph: Optional[
+        tuple[
+            set[str],
+            dict[str, VersionKey],
+            dict[str, tuple[RequirementSpec, ...]],
+            set[str],
+            dict[str, set[str]],
+        ]
+    ] = None,
+) -> Optional[
+    tuple[
+        list[str],
+        dict[str, VersionKey],
+        dict[str, tuple[RequirementSpec, ...]],
+        set[str],
+    ]
+]:
+    """Compute the exact undirected connected component of `target_name` in `(dep, eco)`."""
+    if precomputed_graph is not None:
+        installed_set, all_base_vks, all_base_reqs, all_locked, adj_undir = precomputed_graph
+    else:
+        installed_set, all_base_vks, all_base_reqs, all_locked, adj_undir = _build_eco_graph(
+            ctx, catalog, dep, eco, existing_dep_upgrades
+        )
+
+    if target_name not in installed_set or target_name in all_locked:
+        return None
 
     comp_set: set[str] = {target_name}
     stack = [target_name]
@@ -302,6 +335,7 @@ def _build_eco_problem(
         tuple[list[str], dict[str, VersionKey], dict[str, tuple[RequirementSpec, ...]], set[str]]
     ] = None,
     target_closed_masks: Optional[dict[str, int]] = None,
+    zero_cost_only: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Build compact integer-indexed ecosystem CSP model restricted to target's connected component."""
     target_name = target_pkg[1]
@@ -369,10 +403,11 @@ def _build_eco_problem(
     raw_cands: list[list[tuple[str, VersionKey, int, tuple[tuple[int, VersionRange], ...], dict[int, VersionRange], bool, int]]] = [
         [] for _ in range(n)
     ]
-    incoming_ranges: list[set[VersionRange]] = [set() for _ in range(n)]
+    # Key incoming_ranges by id(rng) to avoid repeated dataclass VersionRange.__hash__ calls
+    incoming_ranges: list[dict[int, VersionRange]] = [{} for _ in range(n)]
     for j in range(n):
         for dst_i, rng in base_reqs[j]:
-            incoming_ranges[dst_i].add(rng)
+            incoming_ranges[dst_i][id(rng)] = rng
 
     for i, name in enumerate(pkgs):
         if locked_mask & (1 << i):
@@ -387,6 +422,9 @@ def _build_eco_problem(
         ] = []
         for idx_ent, ent in enumerate(entries):
             if ent.vk <= run_vk:
+                continue
+            cost = _upgrade_slot_cost(eco, name, ent.vk, shared_slots)
+            if zero_cost_only and cost > 0:
                 continue
             ok = True
             for rng in inc_lock:
@@ -410,13 +448,12 @@ def _build_eco_problem(
                 rmap_c[dst_i] = req.range
             if not ok:
                 continue
-            cost = _upgrade_slot_cost(eco, name, ent.vk, shared_slots)
             in_pref = 1 if (pref_set is not None and ent.vk in pref_set) else 0
             out_list.append(
                 (ent.version, ent.vk, cost, tuple(idx_reqs_l), rmap_c, ent.is_clean, idx_ent + (1000000 if in_pref else 0))
             )
             for dst_i, rng in idx_reqs_l:
-                incoming_ranges[dst_i].add(rng)
+                incoming_ranges[dst_i][id(rng)] = rng
 
         if prefer_clean_newest:
             out_list.sort(
@@ -441,11 +478,11 @@ def _build_eco_problem(
     ]
     full_mask_per_pkg: list[int] = [(1 << len(all_vks_per_pkg[j])) - 1 for j in range(n)]
 
-    # Cache (dst_i, rng) -> bitmask over all_vks_per_pkg[dst_i]
-    range_mask_cache: dict[tuple[int, VersionRange], int] = {}
+    # Cache (dst_i, id(rng)) -> bitmask over all_vks_per_pkg[dst_i] (avoids VersionRange.__hash__)
+    range_mask_cache: dict[tuple[int, int], int] = {}
 
     def _get_out_mask(dst_i: int, rng: VersionRange) -> int:
-        key = (dst_i, rng)
+        key = (dst_i, id(rng))
         m = range_mask_cache.get(key)
         if m is not None:
             return m
@@ -469,7 +506,7 @@ def _build_eco_problem(
             cands[i] = [(c[0], c[1], c[2], c[3], c[4], c[5]) for c in rc]
             continue
 
-        inc_tuple = tuple(incoming_ranges[i])
+        inc_tuple = tuple(incoming_ranges[i].values())
         out_nbrs_set: set[int] = set()
         for c in rc:
             for dst_i in c[4]:
@@ -936,6 +973,15 @@ def find_exact_closing_bundle(
     enable_memo: bool = True,
     stats: Optional[SolverStats] = None,
     component_cache: Optional[dict[Any, Optional[dict[PackageKey, str]]]] = None,
+    precomputed_graph: Optional[
+        tuple[
+            set[str],
+            dict[str, VersionKey],
+            dict[str, tuple[RequirementSpec, ...]],
+            set[str],
+            dict[str, set[str]],
+        ]
+    ] = None,
 ) -> Optional[dict[PackageKey, str]]:
     """Find a Rule-3-valid upgrade bundle on `dep` closing exposure(s) on `target_pkg`.
 
@@ -950,6 +996,9 @@ def find_exact_closing_bundle(
     if running_ver is None:
         return None
     eco = target_pkg[0]
+    zero_only = rem_slots == 0
+    if zero_only and (eco == "plain" or not shared_slots):
+        return None
     run_vk = resolve_vk(ctx, eco, running_ver)
     adv_list = list(closing_advisories)
     if not adv_list:
@@ -959,10 +1008,13 @@ def find_exact_closing_bundle(
     if not avail:
         return None
 
+    target_name = target_pkg[1]
     target_entries: list[ReleaseEntry] = []
     target_closed_masks: Optional[dict[str, int]] = {} if (len(adv_list) > 1 and not require_close_all) else None
     for ent in avail:
         if ent.vk <= run_vk:
+            continue
+        if zero_only and (eco, target_name, ent.vk) not in shared_slots:
             continue
         if require_close_all:
             if not is_version_affected(ent.vk, adv_list):
@@ -982,7 +1034,15 @@ def find_exact_closing_bundle(
     if not target_entries:
         return None
 
-    comp = _extract_component(ctx, catalog, dep, eco, existing_dep_upgrades, target_pkg[1])
+    comp = _extract_component(
+        ctx,
+        catalog,
+        dep,
+        eco,
+        existing_dep_upgrades,
+        target_name,
+        precomputed_graph=precomputed_graph,
+    )
     if comp is None:
         return None
     comp_pkgs, all_base_vks, _, _ = comp
@@ -991,7 +1051,7 @@ def find_exact_closing_bundle(
     if component_cache is not None and not existing_dep_upgrades and not shared_slots and preferred_versions is None:
         cache_key = (
             eco,
-            target_pkg[1],
+            target_name,
             tuple((p, all_base_vks[p]) for p in comp_pkgs),
             tuple(sorted(a.advisory_id for a in adv_list)),
             require_close_all,
@@ -1020,6 +1080,7 @@ def find_exact_closing_bundle(
         preferred_versions=preferred_versions,
         precomputed_comp=comp,
         target_closed_masks=target_closed_masks,
+        zero_cost_only=zero_only,
     )
     if model is None:
         if cache_key is not None and component_cache is not None:

@@ -1,10 +1,21 @@
-"""Stage-4 dependency-aware patch planning decision engine (baseline pass).
+"""Stage-4 optimized dependency-aware, acceptance/revision/failure-resilient patch planning engine.
 
 Exports `build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]`, strictly satisfying
 Stage-4 Rules 3 & 4 (excluding exposures accepted on `ctx.day` from Rule 4 while preserving
 accepted packages in the dependency domain and handling mixed accepted/unaccepted exposures
 per package), dynamic Rule-5 `fix_by`, shared-slot accounting, yanked-release exclusion,
 deployment freezes, determinism, and low single-request CPU latency.
+
+Stage-4 Algorithmic Additions (evidence-backed against world_4.py across all 4 profiles):
+1. Accepted-risk expiry-cliff valuation (`a_end`-shifted savings curves in `build_bundle_curve`,
+   pricing unique-window-before-expiry risk avoidance while respecting Rule-4 exclusion).
+2. Bayesian 2-state team-outage HMM (`app.planner.stage4_signals`) with deadzone against
+   isolated random failures and exact Bellman Day-0 willingness-to-pay discounting
+   `p_exec * (S(0) - V_alt)` on contended days plus 0-cost shared-slot recovery probing.
+3. Per-(deployment, package) pending late-scan vs. failed-upgrade Bayesian posterior
+   (conditioned on team outage history, scan timestamps, and amended advisory ranges).
+4. Exact `rem_slots=0` zero-cost CSP pruning, reusable `(dep, eco)` graph extraction, and
+   hash-free `VersionRange` bitmask caching for low worst-case single-request latency.
 """
 
 from __future__ import annotations
@@ -22,6 +33,7 @@ from app.models import (
 from app.planner.bundles import (
     ReleaseCatalog,
     ReleaseEntry,
+    _build_eco_graph,
     find_exact_closing_bundle,
     is_single_upgrade_valid,
     resolve_vk,
@@ -37,6 +49,7 @@ from app.planner.scheduler import (
     solve_bundle_fl,
     solve_unified_walrasian_dual,
 )
+from app.planner.stage4_signals import ExecutionPriors, infer_execution_priors
 from app.planner_contract import (
     PlanAdvisory,
     PlanExposure,
@@ -90,15 +103,45 @@ def _piggyback_zero_cost_closures(
                 continue
             run_vk = resolve_vk(ctx, eco, run_ver)
             # Fast pre-filter: must have at least one already-opened shared slot > run_vk
-            if not any(svk > run_vk for svk in shared_by_pkg[pk]):
-                continue
+            # that closes at least one open advisory on `pk`.
             exps = pmap[pk]
             advs = [advisories[e.advisory_id] for e in exps]
+            avail = catalog.get_available(pk)
+            if not avail:
+                continue
+            cand_shared_ents: list[ReleaseEntry] = []
+            for ent in reversed(avail):
+                if ent.vk <= run_vk:
+                    break
+                if (eco, pk[1], ent.vk) not in shared_slots:
+                    continue
+                if any(not version_in_ranges(ent.vk, adv.ranges) for adv in advs):
+                    cand_shared_ents.append(ent)
+            if not cand_shared_ents:
+                continue
+
+            # O(deg) single-upgrade fast path before entering CSP
+            existing = cur_dep_up if cur_dep_up is not None else {}
+            single_ver: Optional[str] = None
+            for ent in cand_shared_ents:
+                if ent.is_clean and is_single_upgrade_valid(ctx, dep, existing, pk, ent.vk, ent.requires):
+                    single_ver = ent.version
+                    break
+            if single_ver is None:
+                for ent in cand_shared_ents:
+                    if not ent.is_clean and is_single_upgrade_valid(ctx, dep, existing, pk, ent.vk, ent.requires):
+                        single_ver = ent.version
+                        break
+            if single_ver is not None:
+                dep_upgrades.setdefault(dep_id, {})[pk] = single_ver
+                upgrades_out.append(PlannedUpgrade(dep_id, eco, pk[1], single_ver))
+                continue
+
             bundle = find_exact_closing_bundle(
                 ctx=ctx,
                 catalog=catalog,
                 dep=dep,
-                existing_dep_upgrades=cur_dep_up if cur_dep_up is not None else {},
+                existing_dep_upgrades=existing,
                 target_pkg=pk,
                 closing_advisories=advs,
                 shared_slots=shared_slots,
@@ -188,6 +231,7 @@ def _fill_rule3_safe_proactive_spare_slots(
     shared_slot_ver_str: dict[tuple[str, str, VersionKey], str],
     upgrades_out: list[PlannedUpgrade],
     skip_pkgs_by_dep: Optional[dict[str, set[PackageKey]]] = None,
+    priors: Optional[ExecutionPriors] = None,
 ) -> int:
     """Use leftover slots (after Rule 4 is 100% satisfied) for Rule-3-valid proactive hygiene."""
     if rem_slots <= 0:
@@ -214,7 +258,8 @@ def _fill_rule3_safe_proactive_spare_slots(
         if dow not in dep.windows:
             continue
         wait = next_unfrozen_wait(day, dep.windows, freezes_map.get(dep_id))
-        crit_w2 = float(dep.criticality * wait * wait)
+        team_mult = priors.get_team_exec(dep.team_id) if priors is not None else 1.0
+        crit_w2 = float(dep.criticality * wait * wait) * team_mult
         existing = dep_upgrades.get(dep_id) or {}
         skip_pkgs = skip_pkgs_by_dep.get(dep_id) if skip_pkgs_by_dep else None
 
@@ -427,59 +472,40 @@ def _enforce_rule4_exact(
 
 
 def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
-    """Build a deterministic, strictly Stage-4 Rule-3/Rule-4 compliant patch plan."""
+    """Build an optimized, deterministic, strictly Stage-4 Rule-3/Rule-4 compliant patch plan."""
+    return _build_plan_impl(ctx)
+
+
+def _build_plan_impl(
+    ctx: PlanningContext,
+    *,
+    use_accepted_expiry: bool = True,
+    use_team_hmm: bool = True,
+    use_late_scan_dedup: bool = True,
+) -> list[PlannedUpgrade]:
     slots = ctx.slots
     if slots <= 0:
         return []
 
     day = ctx.day
-    catalog = ReleaseCatalog(ctx)
-    dep_upgrades: dict[str, dict[PackageKey, str]] = {}
-    shared_slots: set[tuple[str, str, VersionKey]] = set()
-    shared_slot_ver_str: dict[tuple[str, str, VersionKey], str] = {}
-    selected_upgrades: list[PlannedUpgrade] = []
-
-    # Stage 4: filter per-exposure (never per-package); accepted exposures on `day` have
-    # weight 0 today and are excluded from Rule 4 completeness.
-    active_exposures: list[PlanExposure] = []
-    accepted_pkgs_by_dep: dict[str, set[PackageKey]] = {}
-    for exp in ctx.open_exposures:
-        if exp.accepted_until is not None and exp.accepted_until >= day:
-            accepted_pkgs_by_dep.setdefault(exp.deployment_id, set()).add(
-                (exp.ecosystem, exp.package)
-            )
-        else:
-            active_exposures.append(exp)
-
-    if not active_exposures:
-        _fill_rule3_safe_proactive_spare_slots(
-            ctx,
-            catalog,
-            slots,
-            dep_upgrades,
-            shared_slots,
-            shared_slot_ver_str,
-            selected_upgrades,
-            skip_pkgs_by_dep=accepted_pkgs_by_dep,
-        )
-        selected_upgrades.sort(key=lambda u: (u.deployment_id, u.ecosystem, u.package))
-        return selected_upgrades
-
     dow = day % 7
     deployments = ctx.deployments
     advisories = ctx.advisories
     frozen_today = ctx.frozen_deployments
     freezes_map = ctx.deployment_freezes
 
-    eff_h = DEFAULT_HORIZON if slots <= 80 else max(7, min(DEFAULT_HORIZON, 1120 // slots))
-    adv_w = compute_advisory_weights(day, advisories, eff_h)
+    catalog = ReleaseCatalog(ctx)
+    priors = infer_execution_priors(
+        ctx,
+        use_team_hmm=use_team_hmm,
+        use_late_scan_dedup=use_late_scan_dedup,
+    )
+    dep_upgrades: dict[str, dict[PackageKey, str]] = {}
+    shared_slots: set[tuple[str, str, VersionKey]] = set()
+    shared_slot_ver_str: dict[tuple[str, str, VersionKey], str] = {}
+    selected_upgrades: list[PlannedUpgrade] = []
 
-    # 1. Group non-accepted open exposures per deployment and package
-    dep_open_exps: dict[str, dict[PackageKey, list[PlanExposure]]] = {}
-    for exp in active_exposures:
-        dep_open_exps.setdefault(exp.deployment_id, {}).setdefault(
-            (exp.ecosystem, exp.package), []
-        ).append(exp)
+    eff_h = DEFAULT_HORIZON if slots <= 80 else max(7, min(DEFAULT_HORIZON, 1120 // slots))
 
     # Freeze-aware allowed days within horizon [0, eff_h)
     win_days_cache: dict[frozenset[int], list[int]] = {}
@@ -520,6 +546,66 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
         dep_allowed_cache[dep_id] = al
         return al
 
+    # 1. Partition open exposures per-exposure (never per-package):
+    # - `dep_open_exps`: strictly NON-accepted exposures on `day` (used for Rule-4 completeness!)
+    # - `dep_all_exps`: ALL open exposures (for co-closure valuation when `use_accepted_expiry=True`)
+    # - `dep_plan_exps`: candidate planning targets (`dep_open_exps` + urgent-expiring accepted pkgs)
+    dep_open_exps: dict[str, dict[PackageKey, list[PlanExposure]]] = {}
+    dep_all_exps: dict[str, dict[PackageKey, list[PlanExposure]]] = {}
+    accepted_only_exps: dict[str, dict[PackageKey, list[PlanExposure]]] = {}
+    accepted_pkgs_by_dep: dict[str, set[PackageKey]] = {}
+
+    for exp in ctx.open_exposures:
+        pk = (exp.ecosystem, exp.package)
+        dep_all_exps.setdefault(exp.deployment_id, {}).setdefault(pk, []).append(exp)
+        if exp.accepted_until is not None and exp.accepted_until >= day:
+            accepted_pkgs_by_dep.setdefault(exp.deployment_id, set()).add(pk)
+            accepted_only_exps.setdefault(exp.deployment_id, {}).setdefault(pk, []).append(exp)
+        else:
+            dep_open_exps.setdefault(exp.deployment_id, {}).setdefault(pk, []).append(exp)
+
+    dep_plan_exps: dict[str, dict[PackageKey, list[PlanExposure]]] = {
+        did: {pk: list(el) for pk, el in pmap.items()}
+        for did, pmap in dep_open_exps.items()
+    }
+
+    # Challenger Point 4: price Day-0 unique-window-before-expiry accepted exposures!
+    if use_accepted_expiry and accepted_only_exps:
+        for dep_id, acc_pmap in accepted_only_exps.items():
+            unacc_pmap = dep_open_exps.get(dep_id)
+            allowed = _get_allowed_days(dep_id)
+            if not allowed or allowed[0] != 0:
+                continue
+            next_t = allowed[1] if len(allowed) >= 2 else next_unfrozen_wait(
+                day, deployments[dep_id].windows, freezes_map.get(dep_id)
+            )
+            for pk, acc_list in acc_pmap.items():
+                if unacc_pmap is not None and pk in unacc_pmap:
+                    # Already targeted for unaccepted exposure(s); co-closure valued via dep_all_exps
+                    continue
+                min_a_end = min((e.accepted_until - day + 1) for e in acc_list if e.accepted_until is not None)
+                if min_a_end < next_t:
+                    # Today is the unique window before acceptance expires!
+                    dep_plan_exps.setdefault(dep_id, {})[pk] = list(acc_list)
+
+    if not dep_plan_exps:
+        _fill_rule3_safe_proactive_spare_slots(
+            ctx,
+            catalog,
+            slots,
+            dep_upgrades,
+            shared_slots,
+            shared_slot_ver_str,
+            selected_upgrades,
+            skip_pkgs_by_dep=accepted_pkgs_by_dep,
+            priors=priors,
+        )
+        selected_upgrades.sort(key=lambda u: (u.deployment_id, u.ecosystem, u.package))
+        return selected_upgrades
+
+    adv_w = compute_advisory_weights(day, advisories, eff_h)
+    dep_curve_exps = dep_all_exps if use_accepted_expiry else dep_open_exps
+
     # 2. Candidate Action Extraction across all horizon-eligible deployments
     # Build per-(dep_id, eco) fast incoming-requirement index ONLY for ecosystems with open exposures.
     empty_dict: dict[PackageKey, str] = {}
@@ -540,9 +626,11 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
 
     # Process Day-0 deployments FIRST to warm component_cache before future-horizon deployments
     ordered_dep_ids = sorted(
-        dep_open_exps,
+        dep_plan_exps,
         key=lambda did: (0 if (did not in frozen_today and dow in deployments[did].windows) else 1, did),
     )
+
+    vk_map = ctx.version_keys
 
     for dep_id in ordered_dep_ids:
         allowed = _get_allowed_days(dep_id)
@@ -550,18 +638,21 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
             continue
         is_day0 = allowed[0] == 0
         dep = deployments[dep_id]
-        pmap = dep_open_exps[dep_id]
+        pmap = dep_plan_exps[dep_id]
+        pmap_curve = dep_curve_exps[dep_id]
 
         # Precompute per-eco base_vks & incoming reqs for ecosystems present in pmap
         ecos_needed = {pk[0] for pk in pmap}
         eco_base_vks: dict[str, dict[str, VersionKey]] = {}
         eco_base_in: dict[str, dict[str, list[Any]]] = {}
+        eco_graphs: dict[str, Any] = {}
         for eco in ecos_needed:
             bv: dict[str, VersionKey] = {}
             bin_map: dict[str, list[Any]] = {}
             for dpk, ver in dep.packages.items():
                 if dpk[0] == eco:
-                    bv[dpk[1]] = resolve_vk(ctx, eco, ver)
+                    vk = vk_map.get((eco, ver))
+                    bv[dpk[1]] = vk if vk is not None else resolve_vk(ctx, eco, ver)
             for pname, pvk in bv.items():
                 reqs = req_map.get((eco, pname, pvk))
                 if reqs:
@@ -639,6 +730,10 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
             # Always run for Day-0 deployments (exact Rule 3/4) and non-plain horizon deployments
             # (for multi-day staggered shared-bundle facility location); skip uncached plain future CSP.
             if best_bundle is None and (is_day0 or eco != "plain"):
+                eco_g = eco_graphs.get(eco)
+                if eco_g is None:
+                    eco_g = _build_eco_graph(ctx, catalog, dep, eco, empty_dict)
+                    eco_graphs[eco] = eco_g
                 if len(advs) > 1:
                     best_bundle = find_exact_closing_bundle(
                         ctx=ctx,
@@ -653,6 +748,7 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
                         minimize_slots=True,
                         prefer_clean_newest=True,
                         component_cache=component_cache,
+                        precomputed_graph=eco_g,
                     )
                 if best_bundle is None:
                     best_bundle = find_exact_closing_bundle(
@@ -668,15 +764,16 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
                         minimize_slots=True,
                         prefer_clean_newest=True,
                         component_cache=component_cache,
+                        precomputed_graph=eco_g,
                     )
                 if partial_single_ver is not None and best_bundle is not None and len(best_bundle) > 1:
                     ub_s, _ = build_bundle_curve(
                         ctx=ctx, catalog=catalog, dep=dep, bundle={pk: partial_single_ver},
-                        dep_exps_by_pkg=pmap, allowed=[allowed[0]], eff_h=eff_h, adv_w=adv_w,
+                        dep_exps_by_pkg=pmap_curve, allowed=[allowed[0]], eff_h=eff_h, adv_w=adv_w,
                     )
                     ub_b, _ = build_bundle_curve(
                         ctx=ctx, catalog=catalog, dep=dep, bundle=best_bundle,
-                        dep_exps_by_pkg=pmap, allowed=[allowed[0]], eff_h=eff_h, adv_w=adv_w,
+                        dep_exps_by_pkg=pmap_curve, allowed=[allowed[0]], eff_h=eff_h, adv_w=adv_w,
                     )
                     if ub_s > 0.0 and (ub_b <= 0.0 or (eco == "plain" and ub_s > ub_b / len(best_bundle))):
                         best_bundle = {pk: partial_single_ver}
@@ -698,7 +795,7 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
                 catalog=catalog,
                 dep=dep,
                 bundle=best_bundle,
-                dep_exps_by_pkg=pmap,
+                dep_exps_by_pkg=pmap_curve,
                 allowed=allowed,
                 eff_h=eff_h,
                 adv_w=adv_w,
@@ -824,6 +921,7 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
                 shared_slot_ver_str,
                 selected_upgrades,
                 skip_pkgs_by_dep=accepted_pkgs_by_dep,
+                priors=priors,
             )
         selected_upgrades.sort(key=lambda u: (u.deployment_id, u.ecosystem, u.package))
         return selected_upgrades
@@ -868,6 +966,7 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
     bundle_keys: list[frozenset[tuple[str, str, VersionKey]]] = []
     bundle_costs: list[int] = []
     bundle_day0_members: list[list[tuple[str, dict[PackageKey, str]]]] = []
+    bundle_day0_probs: list[dict[int, float]] = []
     bundles_data: list[tuple[list[list[tuple[int, float]]], dict[int, list[tuple[int, float]]]]] = []
 
     for bkey, members in grouped_shared.items():
@@ -882,12 +981,22 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
         bundle_keys.append(bkey)
         bundle_costs.append(len(bkey))
         d0_mems: list[tuple[str, dict[PackageKey, str]]] = []
+        d0_probs: dict[int, float] = {}
         m_curves: list[list[tuple[int, float]]] = []
         d_mems: dict[int, list[tuple[int, float]]] = {}
         for mi, (dep_id, bdict, al_sv, is_d0) in enumerate(members):
             m_curves.append(al_sv)
             if is_d0:
                 d0_mems.append((dep_id, bdict))
+                eff_p = priors.get_bundle_day0_prob(
+                    dep_id,
+                    deployments[dep_id].team_id,
+                    bdict,
+                    dep_curve_exps[dep_id],
+                    advisories,
+                )
+                if eff_p < 0.9999:
+                    d0_probs[mi] = eff_p
             for t, sv in al_sv:
                 dm = d_mems.get(t)
                 if dm is None:
@@ -895,6 +1004,7 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
                 else:
                     dm.append((mi, sv))
         bundle_day0_members.append(d0_mems)
+        bundle_day0_probs.append(d0_probs)
         bundles_data.append((m_curves, d_mems))
 
     max_keep_indiv = min(max(sum(cap) + 3 * slots, 400), 650)
@@ -949,7 +1059,18 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
                 v = sv_k - cost * pi[s]
                 if v > best_alt:
                     best_alt = v
-        surplus = s_0 - best_alt
+        raw_surplus = s_0 - best_alt
+        if raw_surplus > 0.0:
+            eff_p = priors.get_bundle_day0_prob(
+                dep_id,
+                deployments[dep_id].team_id,
+                bdict,
+                dep_curve_exps[dep_id],
+                advisories,
+            )
+            surplus = eff_p * raw_surplus
+        else:
+            surplus = raw_surplus
         if sh_bkey is None:
             d0_plain_pool.append([surplus, cost, dep_id, bdict, True])
         else:
@@ -959,8 +1080,33 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
     for bi in bundles_on_day[0]:
         m_curves, d_mems = bundles_data[bi]
         k_b = bundle_costs[bi]
-        v_with, _ = solve_bundle_fl(m_curves, d_mems, pi, slot_cost=k_b, forced_in=0, do_drop=True)
-        v_without, _ = solve_bundle_fl(m_curves, d_mems, pi, slot_cost=k_b, forced_out=0, do_drop=True)
+        v_without, open_without = solve_bundle_fl(
+            m_curves, d_mems, pi, slot_cost=k_b, forced_out=0, do_drop=True
+        )
+        d0_probs = bundle_day0_probs[bi]
+        if d0_probs:
+            open_wo_set = set(open_without)
+            adj_d0: list[tuple[int, float]] = []
+            for mi, sv_0 in d_mems[0]:
+                eff_p = d0_probs.get(mi)
+                if eff_p is None:
+                    adj_d0.append((mi, sv_0))
+                else:
+                    alt_mi = 0.0
+                    for t, sv_t in m_curves[mi]:
+                        if t in open_wo_set and sv_t > alt_mi:
+                            alt_mi = sv_t
+                    base_alt = alt_mi if alt_mi < sv_0 else sv_0
+                    adj_d0.append((mi, eff_p * sv_0 + (1.0 - eff_p) * base_alt))
+            d_mems_eff = dict(d_mems)
+            d_mems_eff[0] = adj_d0
+            v_with, _ = solve_bundle_fl(
+                m_curves, d_mems_eff, pi, slot_cost=k_b, forced_in=0, do_drop=True
+            )
+        else:
+            v_with, _ = solve_bundle_fl(
+                m_curves, d_mems, pi, slot_cost=k_b, forced_in=0, do_drop=True
+            )
         surplus = v_with - v_without
         tie_key = tuple(sorted((sk[0], sk[1]) for sk in bundle_keys[bi]))
         d0_shared_pool.append([surplus, bundle_keys[bi], bundle_day0_members[bi], True, tie_key])
@@ -1157,6 +1303,7 @@ def build_plan(ctx: PlanningContext) -> list[PlannedUpgrade]:
             shared_slot_ver_str,
             selected_upgrades,
             skip_pkgs_by_dep=accepted_pkgs_by_dep,
+            priors=priors,
         )
 
     selected_upgrades.sort(key=lambda u: (u.deployment_id, u.ecosystem, u.package))
